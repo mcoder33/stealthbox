@@ -438,6 +438,16 @@ func run(ctx context.Context, args []string) error {
 			return fmt.Errorf("mcp-service is started by the managed agent launcher")
 		}
 		return stealthbox.ManagedMCPService(ctx, c, *config, f.Args()[0])
+	case "mcp-stdio":
+		if *dry || len(f.Args()) != 1 || !visited["runner"] || !visited["project"] {
+			return fmt.Errorf("mcp-stdio is started by the managed agent client")
+		}
+		return stealthbox.ManagedMCPStdio(ctx, c, *config, *project, *runner, f.Args()[0])
+	case "mcp-ensure":
+		if *dry || len(f.Args()) != 0 {
+			return fmt.Errorf("mcp-ensure is started by the managed MCP client")
+		}
+		return stealthbox.EnsureManagedMCPService(ctx, c, *config)
 	case "serena-stdio":
 		if *dry {
 			fmt.Println("Connect the stdio client to shared Serena")

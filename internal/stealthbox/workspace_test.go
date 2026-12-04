@@ -97,14 +97,21 @@ func TestMCPExecutionAndBinding(t *testing.T) {
 }
 func TestAgentMCPWiring(t *testing.T) {
 	c := bridgeConfig(t)
-	for _, a := range []string{"codex", "claude"} {
-		cmd, e := AgentCommand(c, testMCPURL, "test", a, "mac", nil)
-		if e != nil {
-			t.Fatal(e)
+	for _, agent := range []string{"codex", "claude"} {
+		argv, err := AgentCommand(c, "/private/config.json", "test", agent, "mac", nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-		s := strings.Join(cmd, " ")
-		if !strings.Contains(s, "http://127.0.0.1:") || !strings.Contains(s, "STEALTHBOX_MCP_BEARER_TOKEN") || strings.Contains(s, "stealthbox.command") || strings.Contains(s, c.Bridge.Token) {
-			t.Fatal(s)
+		command := strings.Join(argv, " ")
+		for _, want := range []string{"mcp-stdio", "/private/config.json", "--project", "test", "--runner", "mac"} {
+			if !strings.Contains(command, want) {
+				t.Fatalf("%s launch lacks %q: %s", agent, want, command)
+			}
+		}
+		for _, unwanted := range []string{"http://127.0.0.1:", managedMCPTokenEnv, c.Bridge.Token} {
+			if strings.Contains(command, unwanted) {
+				t.Fatalf("%s launch embeds a service address or credential", agent)
+			}
 		}
 	}
 }

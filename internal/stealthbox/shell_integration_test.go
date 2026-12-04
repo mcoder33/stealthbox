@@ -53,7 +53,7 @@ func TestRootAgentUsesExternalExecutableAndWorkspaceScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	actual := string(b)
-	if strings.Count(actual, "workspace||") != 1 || !strings.Contains(actual, "mcp_servers.stealthbox={url=\"http://127.0.0.1:") || !strings.Contains(actual, "argument with spaces") {
+	if strings.Count(actual, "workspace||") != 1 || !strings.Contains(actual, "mcp_servers.stealthbox={command=") || !strings.Contains(actual, "argument with spaces") {
 		t.Fatal(actual)
 	}
 }

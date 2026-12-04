@@ -116,7 +116,7 @@ def main():
                        '    command: ["sh", "-c", "cat /src/code.txt; printf docker-ok"]\n')
             call(ssh + [f'cat > {VM_ROOT}/a/api/compose.yaml'], input=compose)
             mock = ('#!/bin/sh\n'
-                    'test -n "$STEALTHBOX_MCP_BEARER_TOKEN" || exit 91\n'
+                    'test -z "$STEALTHBOX_MCP_BEARER_TOKEN" || exit 91\n'
                     'printf "%s|%s|%s\\n" "$STEALTHBOX_SCOPE" "$STEALTHBOX_PROJECT" "$PWD" '
                     '>> /home/developer/agent-launches\n'
                     'printf "%s\\n" "$@" > /home/developer/agent-arguments\n')
@@ -286,7 +286,7 @@ def main():
                                if 'workspace||' + VM_ROOT + '/b/api' in remote('cat', '/home/developer/agent-launches') else '')
             assert 'workspace||' + VM_ROOT + '/a/api' in launches and 'workspace||' + VM_ROOT + '/b/api' in launches
             args = remote('cat', '/home/developer/agent-arguments')
-            assert shared_url in args and 'bearer_token_env_var="STEALTHBOX_MCP_BEARER_TOKEN"' in args, args
+            assert "mcp-stdio" in args and shared_url not in args, args
             assert mcp_service() == (shared_pid, shared_url)
             print('PASS root tmux shell and ordinary new window inherit the shared workspace MCP', flush=True)
             pane = remote('tmux', '-L', 'stealthbox', 'split-window', '-h', '-P', '-F', '#{pane_id}',
@@ -295,8 +295,11 @@ def main():
             wait_for(lambda: '--fixture-third' in remote('cat', '/home/developer/agent-arguments'))
             args = remote('cat', '/home/developer/agent-arguments').splitlines()
             server = json.loads(args[args.index('--mcp-config') + 1])['mcpServers']['stealthbox']
-            assert server['type'] == 'http' and server['url'] == shared_url, server
-            assert server['headers']['Authorization'] == 'Bearer ${STEALTHBOX_MCP_BEARER_TOKEN}', server
+            assert server == {
+                'type': 'stdio',
+                'command': REMOTE_BIN,
+                'args': ['mcp-stdio', '--config', REMOTE_CONFIG, '--project', '', '--runner', 'mac', '--', 'stealthbox'],
+            }, server
             assert mcp_service() == (shared_pid, shared_url)
             before = remote('tmux', '-L', 'stealthbox', 'display-message', '-p', '-t', 'stealthbox',
                             '#{window_id}|#{pane_id}|#{pane_pid}|#{session_windows}')
@@ -315,6 +318,55 @@ def main():
                            '#{window_id}|#{pane_id}|#{pane_pid}|#{session_windows}')
             assert before == after, (before, after)
             print('PASS ordinary split pane + Claude wrapper; bare stealthbox reconnect preserves active pane/process/windows', flush=True)
+            with subprocess.Popen(ssh + [shlex.join([server['command'], *server['args']])],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as relay:
+                def rpc(method, params=None, request_id=None):
+                    request = {'jsonrpc': '2.0', 'method': method}
+                    if params is not None:
+                        request['params'] = params
+                    if request_id is not None:
+                        request['id'] = request_id
+                    relay.stdin.write(json.dumps(request).encode() + b'\n')
+                    relay.stdin.flush()
+                    if request_id is None:
+                        return None
+                    deadline = time.monotonic() + 60
+                    while True:
+                        readable, _, _ = select.select([relay.stdout], [], [], max(0, deadline - time.monotonic()))
+                        assert readable, f'MCP relay timed out in {method}'
+                        reply = json.loads(relay.stdout.readline())
+                        if 'id' not in reply and 'method' in reply:
+                            continue
+                        assert reply['id'] == request_id and 'error' not in reply, reply
+                        return reply['result']
+
+                def runner_call(request_id):
+                    result = rpc('tools/call', {
+                        'name': 'runner_run', 'arguments': {
+                            'path': 'a/api', 'argv': ['sh', '-c', 'printf relay-runner-ok']
+                        }
+                    }, request_id)
+                    assert not result.get('isError'), result
+                    output = result['content'][0]['text']
+                    assert 'relay-runner-ok' in output and '"runner":"mac"' in output, output
+
+                rpc('initialize', {'protocolVersion': '2025-11-25', 'capabilities': {},
+                                   'clientInfo': {'name': 'integration', 'version': '1'}}, 1)
+                rpc('notifications/initialized')
+                runner_call(2)
+                remote('sh', '-c', f'cp {REMOTE_BIN} {REMOTE_BIN}.next && mv {REMOTE_BIN}.next {REMOTE_BIN}')
+                remote(REMOTE_BIN, 'mcp-ensure', '--config', REMOTE_CONFIG)
+                replacement_pid, _ = mcp_service()
+                assert replacement_pid != shared_pid
+                runner_call(3)
+                remote('kill', '-TERM', str(replacement_pid))
+                wait_for(lambda: not remote('sh', '-c', f'ls {profile_state} 2>/dev/null || true').strip())
+                runner_call(4)
+                assert mcp_service()[0] != replacement_pid
+                relay.stdin.close()
+                assert relay.wait(timeout=15) == 0
+            print('PASS live stdio client retains the Mac runner across binary replacement and service exit', flush=True)
+
             plan = temporary / 'export-plan.json'
             preview = call([str(binary), 'source', 'export', '--config', str(config), '--path', 'b/api',
                             '--plan', str(plan)], env=env)

@@ -8,8 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"syscall"
 	"time"
 )
@@ -165,7 +163,7 @@ func Guide(project, runner string) string {
 	return fmt.Sprintf(`Stealth Box environment: project=%s, default runner=%s.
 The agent and authoritative source code live on the VM. The Mac runner synchronizes uncommitted VM files into a disposable Mac checkout, executes there and returns output. Volumes and databases are not moved. Use mac_exec for explicit Mac tasks only when that tool is enabled. Mac commands execute with the Mac user's permissions, not in a security sandbox. Use vm_exec for explicit VM commands outside the runner workloads described below.`, project, runner) + workloadGuide + imageGuide
 }
-func AgentCommand(c Config, mcpURL, project, agent, runner string, extra []string) ([]string, error) {
+func AgentCommand(c Config, configPath, project, agent, runner string, extra []string) ([]string, error) {
 	args, ok := c.Agents[agent]
 	if !ok {
 		switch agent {
@@ -181,31 +179,38 @@ func AgentCommand(c Config, mcpURL, project, agent, runner string, extra []strin
 	if !usesManagedAgentMCP(agent, extra) {
 		return append(args, extra...), nil
 	}
-	timeout := mcpHTTPCallTimeout(c) + mcpHTTPReadTimeout + mcpHTTPWriteTimeout + 5*time.Second
+	bin, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	mcpArgs := func(name string) []string {
+		return []string{"mcp-stdio", "--config", configPath, "--project", project, "--runner", runner, "--", name}
+	}
+	servers := []string{"stealthbox"}
+	if c.Workspace.Serena != nil {
+		servers = append(servers, "serena")
+	}
 	switch agent {
 	case "codex":
-		server := fmt.Sprintf(`mcp_servers.stealthbox={url=%s,bearer_token_env_var=%s,tool_timeout_sec=%d}`,
-			JSONString(mcpURL), JSONString(managedMCPTokenEnv), timeout/time.Second)
-		args = append(args, "-c", server)
-		if c.Workspace.Serena != nil {
-			args = append(args, "-c", fmt.Sprintf(`mcp_servers.serena={url=%s,bearer_token_env_var=%s,tool_timeout_sec=%d}`, JSONString(strings.TrimSuffix(mcpURL, "/mcp")+"/serena"), JSONString(managedMCPTokenEnv), timeout/time.Second))
+		timeout := managedMCPToolTimeout(c)
+		for _, name := range servers {
+			server := fmt.Sprintf(`mcp_servers.%s={command=%s,args=%s,tool_timeout_sec=%d}`,
+				name, JSONString(bin), JSONString(mcpArgs(name)), timeout/time.Second)
+			args = append(args, "-c", server)
 		}
 	case "claude":
-		timeoutMS := timeout.Milliseconds()
-		if configured, err := strconv.ParseInt(os.Getenv("MCP_TOOL_TIMEOUT"), 10, 64); err == nil && configured > 0 {
-			timeoutMS = configured
-		}
-		server := map[string]any{"type": "http", "url": mcpURL, "timeout": timeoutMS, "headers": map[string]string{
-			"Authorization": "Bearer ${" + managedMCPTokenEnv + "}",
-		}}
-		servers := map[string]any{"stealthbox": server}
-		if c.Workspace.Serena != nil {
-			servers["serena"] = map[string]any{"type": "http", "url": strings.TrimSuffix(mcpURL, "/mcp") + "/serena", "timeout": timeoutMS, "headers": server["headers"]}
+		entries := make(map[string]any, len(servers))
+		for _, name := range servers {
+			entries[name] = map[string]any{"type": "stdio", "command": bin, "args": mcpArgs(name)}
 		}
 		args = append(args, "--append-system-prompt", Guide(project, runner), "--mcp-config",
-			JSONString(map[string]any{"mcpServers": servers}))
+			JSONString(map[string]any{"mcpServers": entries}))
 	}
 	return append(args, extra...), nil
+}
+
+func managedMCPToolTimeout(c Config) time.Duration {
+	return mcpStartupTimeout + mcpHTTPCallTimeout(c) + mcpHTTPReadTimeout + mcpHTTPWriteTimeout + 5*time.Second
 }
 
 func usesManagedAgentMCP(agent string, extra []string) bool {

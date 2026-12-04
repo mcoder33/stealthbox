@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const testMCPURL = "http://127.0.0.1:19001/mcp"
+const testMCPConfig = "/private/config.json"
 
 func seedManagedMCP(t *testing.T, c Config, configPath string) {
 	t.Helper()
@@ -95,22 +95,24 @@ func TestManagedMCPDropsLauncherScopeFromSharedEnv(t *testing.T) {
 	}
 }
 
-func TestManagedAgentTimeoutCoversBridgeQueueAndOperation(t *testing.T) {
+func TestManagedAgentTimeoutCoversReconnectAndCall(t *testing.T) {
 	c := bridgeConfig(t)
 	c.Bridge.TimeoutSeconds = 240
-	t.Setenv("MCP_TOOL_TIMEOUT", "")
-	codex, err := AgentCommand(c, testMCPURL, "test", "codex", "mac", nil)
-	if err != nil || !strings.Contains(strings.Join(codex, " "), "tool_timeout_sec=740") {
-		t.Fatalf("Codex did not budget for queue and execution: %q, %v", codex, err)
+	config := filepath.Join(t.TempDir(), "config.json")
+	seedManagedMCP(t, c, config)
+	codex, err := AgentCommand(c, config, "test", "codex", "mac", nil)
+	if err != nil || !strings.Contains(strings.Join(codex, " "), "tool_timeout_sec=755") {
+		t.Fatalf("Codex did not budget for reconnect, queue and execution: %q, %v", codex, err)
 	}
-	claude, err := AgentCommand(c, testMCPURL, "test", "claude", "mac", nil)
-	if err != nil || !strings.Contains(strings.Join(claude, " "), `"timeout":740000`) {
-		t.Fatalf("Claude did not budget for queue and execution: %q, %v", claude, err)
+	t.Setenv("MCP_TOOL_TIMEOUT", "")
+	_, env, err := prepareManagedAgent(t.Context(), c, config, "test", "claude", "mac", nil)
+	if err != nil || strings.Join(env, " ") != "MCP_TOOL_TIMEOUT=755000" {
+		t.Fatalf("Claude did not budget for reconnect, queue and execution: %q, %v", env, err)
 	}
 	t.Setenv("MCP_TOOL_TIMEOUT", "2000")
-	claude, err = AgentCommand(c, testMCPURL, "test", "claude", "mac", nil)
-	if err != nil || !strings.Contains(strings.Join(claude, " "), `"timeout":2000`) {
-		t.Fatalf("Claude ignored an explicitly configured timeout: %q, %v", claude, err)
+	_, env, err = prepareManagedAgent(t.Context(), c, config, "test", "claude", "mac", nil)
+	if err != nil || len(env) != 0 {
+		t.Fatalf("Claude default overwrites the user's timeout: %q, %v", env, err)
 	}
 }
 

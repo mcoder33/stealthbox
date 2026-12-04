@@ -129,24 +129,18 @@ func workspaceLaunchEnv(c Config, configPath string, launch workspaceLaunch) []s
 }
 
 func prepareManagedAgent(ctx context.Context, c Config, configPath, project, agent, runner string, extra []string) (argv, environment []string, err error) {
-	scope := MCPScope{Project: project, Runner: runner, Workspace: agentScope(c, project) == "workspace"}
-	url, token, err := ensureManagedMCP(ctx, c, configPath, scope)
+	configPath, _, err = managedMCPPaths(configPath)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := EnsureManagedMCPService(ctx, c, configPath); err != nil {
 		return nil, nil, fmt.Errorf("start shared MCP service: %w", err)
 	}
-	argv, err = AgentCommand(c, url, project, agent, runner, extra)
-	return argv, managedMCPEnv(token), err
-}
-
-func managedMCPEnv(token string) []string {
-	local := []string{"127.0.0.1", "localhost"}
-	for _, name := range []string{"NO_PROXY", "no_proxy"} {
-		if value := os.Getenv(name); value != "" {
-			local = append(local, value)
-		}
+	argv, err = AgentCommand(c, configPath, project, agent, runner, extra)
+	if agent == "claude" && os.Getenv("MCP_TOOL_TIMEOUT") == "" {
+		environment = []string{fmt.Sprintf("MCP_TOOL_TIMEOUT=%d", managedMCPToolTimeout(c).Milliseconds())}
 	}
-	noProxy := strings.Join(local, ",")
-	return []string{managedMCPTokenEnv + "=" + token, "NO_PROXY=" + noProxy, "no_proxy=" + noProxy}
+	return argv, environment, err
 }
 
 // ExecManagedAgent replaces the tmux pane's bootstrap with the native client.
