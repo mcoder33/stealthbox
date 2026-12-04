@@ -319,7 +319,7 @@ def main():
             assert before == after, (before, after)
             print('PASS ordinary split pane + Claude wrapper; bare stealthbox reconnect preserves active pane/process/windows', flush=True)
             with subprocess.Popen(ssh + [shlex.join([server['command'], *server['args']])],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as relay:
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as relay:
                 def rpc(method, params=None, request_id=None):
                     request = {'jsonrpc': '2.0', 'method': method}
                     if params is not None:
@@ -330,11 +330,15 @@ def main():
                     relay.stdin.flush()
                     if request_id is None:
                         return None
-                    readable, _, _ = select.select([relay.stdout], [], [], 60)
-                    assert readable, f'MCP relay timed out in {method}'
-                    reply = json.loads(relay.stdout.readline())
-                    assert reply['id'] == request_id and 'error' not in reply, reply
-                    return reply['result']
+                    deadline = time.monotonic() + 60
+                    while True:
+                        readable, _, _ = select.select([relay.stdout], [], [], max(0, deadline - time.monotonic()))
+                        assert readable, f'MCP relay timed out in {method}'
+                        reply = json.loads(relay.stdout.readline())
+                        if 'id' not in reply and 'method' in reply:
+                            continue
+                        assert reply['id'] == request_id and 'error' not in reply, reply
+                        return reply['result']
 
                 def runner_call(request_id):
                     result = rpc('tools/call', {

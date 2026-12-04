@@ -83,10 +83,10 @@ func TestManagedMCPRelayReconnectsWithoutReopeningClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	if result, err := call(); err != nil {
-		if !strings.Contains(err.Error(), "execution=not_started") {
+		if !strings.Contains(err.Error(), "execution=not_started: connect to shared MCP service: start shared MCP service") {
 			t.Fatalf("service outage: %v", err)
 		}
-	} else if !result.IsError || !strings.Contains(result.Content[0].(*mcp.TextContent).Text, "execution=not_started") {
+	} else if !result.IsError || !strings.Contains(result.Content[0].(*mcp.TextContent).Text, "execution=not_started: connect to shared MCP service: start shared MCP service") {
 		t.Fatalf("service outage: %#v", result)
 	}
 	publish("third")
