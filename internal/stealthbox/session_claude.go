@@ -167,6 +167,9 @@ func exchangeClaudeMessage(ctx context.Context, pid int, addr, message string) (
 	}
 	answer, err := receiveClaudeAnswer(ctx, listener, pid, addr, packet.ID)
 	if err != nil {
+		if cause := ctx.Err(); cause != nil {
+			err = cause
+		}
 		return "", fmt.Errorf("%w: no verified Claude reply (the receiving session may hold or refuse messages): %w", ErrSessionOutcomeUnknown, err)
 	}
 	return answer, nil
@@ -225,9 +228,6 @@ func receiveClaudeAnswer(ctx context.Context, listener *net.UnixListener, pid in
 	for {
 		conn, err := listener.AcceptUnix()
 		if err != nil {
-			if ctx.Err() != nil {
-				return "", ctx.Err()
-			}
 			return "", err
 		}
 		if err := checkClaudePeer(conn, pid); err != nil {

@@ -23,7 +23,10 @@ const (
 	macSessionDefaultTimeout = 5 * time.Minute
 	macSessionMaxTimeout     = 30 * time.Minute
 	macSessionMaxMessage     = 1 << 20
-	macSessionMaxReply       = 4 << 20
+	// JSON can use six bytes (\u00XX) for one text byte. Allow room for
+	// the encoded message and its request envelope before checking the decoded text.
+	macSessionMaxRequest = 6*macSessionMaxMessage + 4096
+	macSessionMaxReply   = 4 << 20
 	// The bridge adds this time to the dialogue deadline for transfer.
 	macSessionTransferMargin = 30 * time.Second
 )
@@ -163,7 +166,7 @@ func serveMacSession(w http.ResponseWriter, r *http.Request, c Config) {
 		return
 	}
 	var req macSessionRequest
-	decoder := json.NewDecoder(io.LimitReader(r.Body, macSessionMaxMessage+4096))
+	decoder := json.NewDecoder(io.LimitReader(r.Body, macSessionMaxRequest))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&req); err != nil {
 		http.Error(w, "invalid Mac session request", http.StatusBadRequest)

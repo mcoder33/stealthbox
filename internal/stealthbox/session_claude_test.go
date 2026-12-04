@@ -116,6 +116,62 @@ func TestClaudeLiveSessionExchange(t *testing.T) {
 	}
 }
 
+func TestClaudeSessionPreservesDeadlineWhileReadingPartialReply(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sb-claude-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	addr := filepath.Join(dir, "native.sock")
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: addr, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	if err := listener.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := exchangeClaudeMessage(ctx, os.Getpid(), addr, "partial reply test")
+		result <- err
+	}()
+
+	conn, err := listener.AcceptUnix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var question claudeMessage
+	if err := json.NewDecoder(conn).Decode(&question); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := net.Dial("unix", strings.TrimPrefix(question.From, "uds:"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reply.Close()
+	if _, err := io.WriteString(reply, `{"msgV":1,`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Keep the incomplete reply open until the caller's deadline expires.
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrSessionOutcomeUnknown) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("want an unknown outcome caused by deadline, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("partial reply did not stop at the deadline")
+	}
+}
+
 func TestClaudeAnswerRequiresTargetEnvelope(t *testing.T) {
 	const addr = "/tmp/synthetic.sock"
 	const id = "request-id"
