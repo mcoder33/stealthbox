@@ -209,18 +209,12 @@ func acquireManagedMCPDaemon(ctx context.Context, statePath, generation string) 
 	return lease, nil
 }
 
-func ensureManagedMCP(parent context.Context, c Config, configPath string, scope MCPScope) (url, token string, err error) {
-	if !scope.validHTTPBinding() {
-		return "", "", fmt.Errorf("MCP client needs a project or workspace binding and runner")
-	}
+// EnsureManagedMCPService starts the current profile service if needed.
+func EnsureManagedMCPService(parent context.Context, c Config, configPath string) error {
 	ctx, cancel := context.WithTimeout(parent, mcpStartupTimeout)
 	defer cancel()
-	state, err := managedMCPInstance(ctx, c, configPath)
-	if err != nil {
-		return "", "", err
-	}
-	bearer, err := MCPHTTPBearer(state.Key, scope)
-	return state.url() + mcpHTTPPath, bearer, err
+	_, err := managedMCPInstance(ctx, c, configPath)
+	return err
 }
 
 func managedMCPInstance(ctx context.Context, c Config, configPath string) (managedMCPState, error) {

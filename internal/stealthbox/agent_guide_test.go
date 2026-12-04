@@ -16,7 +16,7 @@ func TestAgentStartupGuide(t *testing.T) {
 				name = agent + "/named"
 			}
 			t.Run(name, func(t *testing.T) {
-				argv, err := AgentCommand(cfg, testMCPURL, project, agent, "local", []string{"resume"})
+				argv, err := AgentCommand(cfg, testMCPConfig, project, agent, "local", []string{"resume"})
 				if err != nil {
 					t.Fatal(err)
 				}

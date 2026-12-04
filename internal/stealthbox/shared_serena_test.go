@@ -364,21 +364,21 @@ func TestSharedSerenaCapacityAndWaitingCancellation(t *testing.T) {
 func TestManagedClientsSelectSharedSerenaOnlyWhenConfigured(t *testing.T) {
 	c := rootConfig(t)
 	for _, agent := range []string{"codex", "claude"} {
-		argv, err := AgentCommand(c, testMCPURL, "", agent, "vm", nil)
+		argv, err := AgentCommand(c, testMCPConfig, "", agent, "vm", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if strings.Contains(strings.Join(argv, " "), "/serena") {
+		if strings.Contains(strings.Join(argv, " "), `"--","serena"`) {
 			t.Fatal("registered before opt-in", argv)
 		}
 		opted := c
 		opted.Workspace.Serena = serenaFixtureManifest("/bin/false")
-		argv, err = AgentCommand(opted, testMCPURL, "", agent, "vm", nil)
+		argv, err = AgentCommand(opted, testMCPConfig, "", agent, "vm", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		joined := strings.Join(argv, " ")
-		for _, want := range []string{strings.TrimSuffix(testMCPURL, "/mcp") + "/serena", testMCPURL, managedMCPTokenEnv} {
+		for _, want := range []string{`"--","serena"`, `"--","stealthbox"`, testMCPConfig} {
 			if !strings.Contains(joined, want) {
 				t.Fatal(agent, want, argv)
 			}

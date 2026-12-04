@@ -3,52 +3,99 @@ package stealthbox
 import (
 	"context"
 	"errors"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"net/http"
-	"net/http/httptest"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func TestStandaloneSerenaClient(t *testing.T) {
-	ctx := context.Background()
-	upstream := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1"}, &mcp.ServerOptions{Instructions: "Choose a worktree"})
-	mcp.AddTool(upstream, &mcp.Tool{Name: "lookup"}, func(_ context.Context, _ *mcp.CallToolRequest, arg struct {
-		Worktree string `json:"worktree"`
-	}) (*mcp.CallToolResult, any, error) {
-		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: arg.Worktree}}, IsError: arg.Worktree == ""}, nil, nil
-	})
-	handler := mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server { return upstream }, nil)
-	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer test-only" {
-			http.Error(w, "missing bearer", 401)
-			return
+func TestManagedMCPRelayReconnectsWithoutReopeningClient(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	c := sourceTestConfig(t)
+	repo := canonicalTemp(t)
+	c.Projects["repo"] = Project{Source: Endpoint{Path: repo}, Runners: map[string]Endpoint{"vm": {Path: repo}}}
+	scope := MCPScope{Runner: "vm", Project: "repo"}
+	impl := &mcp.Implementation{Name: "stealthbox", Version: "test"}
+	statePath := filepath.Join(t.TempDir(), "endpoint.json")
+
+	publish := func(name string) (managedMCPState, context.CancelFunc, <-chan error) {
+		t.Helper()
+		listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
 		}
-		handler.ServeHTTP(w, r)
-	}))
-	defer httpServer.Close()
+		state, err := publishManagedMCPState(statePath, name, listener.Addr().(*net.TCPAddr).Port)
+		if err != nil {
+			listener.Close()
+			t.Fatal(err)
+		}
+		lifetime, stop := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() { done <- ServeMCPHTTP(lifetime, c, listener, state.Key) }()
+		t.Cleanup(stop)
+		return state, stop, done
+	}
+	before, stopFirst, firstDone := publish("first")
+	open := func(ctx context.Context) (*mcp.ClientSession, error) {
+		state, err := readManagedMCPState(statePath)
+		if err != nil {
+			return nil, err
+		}
+		if !state.ready(ctx) {
+			return nil, fmt.Errorf("fixture service unavailable")
+		}
+		return connectManagedMCP(ctx, impl, state, scope, mcpHTTPPath)
+	}
 	serverSide, clientSide := mcp.NewInMemoryTransports()
 	done := make(chan error, 1)
-	go func() { done <- serveSerenaClient(ctx, httpServer.URL, "test-only", serverSide) }()
-	session, err := mcp.NewClient(&mcp.Implementation{Name: "consumer", Version: "1"}, nil).Connect(ctx, clientSide, nil)
+	go func() { done <- serveManagedMCPRelay(ctx, impl, open, serverSide) }()
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "agent", Version: "1"}, nil).Connect(ctx, clientSide, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer session.Close()
-	if session.InitializeResult().Instructions != "Choose a worktree" {
-		t.Fatal("lost instructions")
+	call := func() (*mcp.CallToolResult, error) {
+		return session.CallTool(ctx, &mcp.CallToolParams{Name: "runner_run",
+			Arguments: map[string]any{"argv": []string{"sh", "-c", "echo run >> marker; printf executed"}}})
 	}
-	listed, err := session.ListTools(ctx, nil)
-	if err != nil || len(listed.Tools) != 1 || listed.Tools[0].Name != "lookup" {
-		t.Fatalf("tools: %v, %v", listed, err)
-	}
-	for _, root := range []string{"tree-a", "tree-b", ""} {
-		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "lookup", Arguments: map[string]string{"worktree": root}})
-		if err != nil || result.IsError != (root == "") || result.Content[0].(*mcp.TextContent).Text != root {
-			t.Fatalf("call: %v, %v", result, err)
+	callOK := func() {
+		t.Helper()
+		result, err := call()
+		if err != nil || result.IsError || !strings.Contains(result.Content[0].(*mcp.TextContent).Text, "executed") {
+			t.Fatalf("runner call: %#v, %v", result, err)
 		}
+	}
+	callOK()
+	after, stopSecond, secondDone := publish("second")
+	if before.Port == after.Port || string(before.Key) == string(after.Key) {
+		t.Fatal("replacement did not change both port and credential")
+	}
+	stopFirst()
+	if err := <-firstDone; err != nil {
+		t.Fatal(err)
+	}
+	callOK()
+	stopSecond()
+	if err := <-secondDone; err != nil {
+		t.Fatal(err)
+	}
+	if result, err := call(); err != nil {
+		if !strings.Contains(err.Error(), "execution=not_started") {
+			t.Fatalf("service outage: %v", err)
+		}
+	} else if !result.IsError || !strings.Contains(result.Content[0].(*mcp.TextContent).Text, "execution=not_started") {
+		t.Fatalf("service outage: %#v", result)
+	}
+	publish("third")
+	callOK()
+	if marker, err := os.ReadFile(filepath.Join(repo, "marker")); err != nil || strings.Count(string(marker), "run") != 3 {
+		t.Fatalf("runner executed an unexpected number of times: %q, %v", marker, err)
 	}
 	session.Close()
 	if err := <-done; err != nil {
