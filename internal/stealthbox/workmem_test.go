@@ -4,12 +4,17 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -17,9 +22,17 @@ import (
 // fakeWorkMemScript prints its arguments, stdin and caller, then exits with
 // FAKE_WORKMEM_EXIT. "sleep" and "flood" exercise the timeout and output limits.
 const fakeWorkMemScript = `#!/bin/sh
-if [ "$1" = "--version" ]; then echo "work-memory 9.9.9"; exit 0; fi
+if [ "$1" = "--version" ]; then
+  echo x >> "$0.version-asked"
+  if [ -e "$0.version-slow" ]; then sleep 1; fi
+  if [ -e "$0.version-broken" ]; then exit 1; fi
+  echo "work-memory 9.9.9"; exit 0
+fi
+if [ "$1" = "tree" ]; then sleep 30 & echo $! > "$2"; wait; fi
 if [ "$1" = "sleep" ]; then exec sleep 30; fi
 if [ "$1" = "flood" ]; then exec head -c "$2" /dev/zero; fi
+if [ "$1" = "flood-stderr" ]; then exec head -c "$2" /dev/zero >&2; fi
+if [ "$1" = "flood-both" ]; then head -c "$2" /dev/zero; exec head -c "$2" /dev/zero >&2; fi
 if [ "$1" = "drain" ]; then exec cat >/dev/null; fi
 if [ "$1" = "selfkill" ]; then kill -TERM $$; fi
 printf 'caller=%s\n' "$WORKMEM_CALLER"
@@ -114,12 +127,12 @@ func TestWorkMemReturnsExitCodeAndStderr(t *testing.T) {
 	}
 }
 
-func TestWorkMemReportsSignalAsFailure(t *testing.T) {
+func TestWorkMemReportsSignalLikeAShell(t *testing.T) {
 	pathDir, _ := isolateWorkMemLookup(t)
 	writeFakeWorkMem(t, pathDir)
 	_, _, err := runWorkMem(workMemBridge(t, nil), "", time.Minute, "selfkill")
 	var exit *ExitError
-	if !errors.As(err, &exit) || exit.Code != 1 {
+	if !errors.As(err, &exit) || exit.Code != 128+15 { // SIGTERM, as a shell reports it
 		t.Fatalf("err=%v", err)
 	}
 }
@@ -237,6 +250,12 @@ func TestWorkMemEnforcesTimeoutAndLimits(t *testing.T) {
 	if _, _, err := runWorkMem(c, "", time.Minute, "flood", "4194305"); err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("output limit: %v", err)
 	}
+	if _, _, err := runWorkMem(c, "", time.Minute, "flood-stderr", "4194305"); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("stderr limit: %v", err)
+	}
+	if stdout, stderr, err := runWorkMem(c, "", time.Minute, "flood-both", "4194304"); err != nil || len(stdout) != workMemMaxOutput || len(stderr) != workMemMaxOutput {
+		t.Fatalf("both streams at the limit: %d %d %v", len(stdout), len(stderr), err)
+	}
 	if _, _, err := runWorkMem(c, strings.Repeat("x", workMemMaxStdin), time.Minute, "drain"); err != nil {
 		t.Fatalf("stdin at the limit: %v", err)
 	}
@@ -253,11 +272,201 @@ func TestWorkMemEnforcesTimeoutAndLimits(t *testing.T) {
 	}
 }
 
+func TestWorkMemTimeoutStopsDescendants(t *testing.T) {
+	pathDir, _ := isolateWorkMemLookup(t)
+	writeFakeWorkMem(t, pathDir)
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	if _, _, err := runWorkMem(workMemBridge(t, nil), "", time.Second, "tree", pidFile); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("timeout: %v", err)
+	}
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for syscall.Kill(pid, 0) == nil {
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatalf("descendant %d outlived the WorkMem timeout", pid)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestWorkMemOpenStdinEndsWithinTimeout(t *testing.T) {
+	pathDir, _ := isolateWorkMemLookup(t)
+	writeFakeWorkMem(t, pathDir)
+	c := workMemBridge(t, nil)
+	stdin, writer := io.Pipe()
+	defer writer.Close()
+	started := time.Now()
+	err := RunWorkMem(context.Background(), c, []string{"a"}, stdin, time.Second, io.Discard, io.Discard)
+	if err == nil || errors.Is(err, ErrWorkMemUnavailable) || !strings.Contains(err.Error(), "stdin") {
+		t.Fatalf("err=%v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Fatalf("open stdin held the call for %s", elapsed)
+	}
+}
+
+// fakeBridge answers /health with workmem and handles /workmem itself.
+func fakeBridge(t *testing.T, workMem string, handle http.HandlerFunc) (Config, *atomic.Int32) {
+	t.Helper()
+	c := bridgeConfig(t)
+	dir, err := os.MkdirTemp("/tmp", "sb-workmem-fake-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	c.Bridge.Socket = filepath.Join(dir, "bridge.sock")
+	listener, err := net.Listen("unix", c.Bridge.Socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	posts := &atomic.Int32{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true`+workMem+`}`)
+	})
+	mux.HandleFunc("POST "+workMemEndpoint, func(w http.ResponseWriter, r *http.Request) {
+		posts.Add(1)
+		handle(w, r)
+	})
+	server := &http.Server{Handler: mux}
+	t.Cleanup(func() { _ = server.Close() })
+	go func() { _ = server.Serve(listener) }()
+	return c, posts
+}
+
+func TestWorkMemDropAfterPostIsUnknownNotUnavailable(t *testing.T) {
+	c, posts := fakeBridge(t, `,"workmem":{"found":true,"path":"/wm"}`, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	})
+	_, _, err := runWorkMem(c, "", time.Minute, "a")
+	if err == nil || errors.Is(err, ErrWorkMemUnavailable) || !strings.Contains(err.Error(), "outcome unknown") || posts.Load() != 1 {
+		t.Fatalf("posts=%d err=%v", posts.Load(), err)
+	}
+}
+
+func TestWorkMemMissingOnMacIsRefusedBeforeSending(t *testing.T) {
+	c, posts := fakeBridge(t, `,"workmem":{"found":false,"error":"WorkMem CLI not found on the Mac"}`, func(http.ResponseWriter, *http.Request) {})
+	_, _, err := runWorkMem(c, "", time.Minute, "a")
+	if !errors.Is(err, ErrWorkMemUnavailable) || !strings.Contains(err.Error(), "not found") || posts.Load() != 0 {
+		t.Fatalf("posts=%d err=%v", posts.Load(), err)
+	}
+}
+
+func TestOldBridgeWithoutWorkMemIsUnavailable(t *testing.T) {
+	c, _ := fakeBridge(t, "", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
+	if _, _, err := runWorkMem(c, "", time.Minute, "a"); !errors.Is(err, ErrWorkMemUnavailable) || !strings.Contains(err.Error(), "update Stealth Box") {
+		t.Fatalf("err=%v", err)
+	}
+	if guide := workMemGuide(context.Background(), c); guide != "" {
+		t.Fatalf("an old bridge got the WorkMem guide: %q", guide)
+	}
+}
+
+func TestHealthFindsWorkMemWithoutStartingIt(t *testing.T) {
+	pathDir, _ := isolateWorkMemLookup(t)
+	path := writeFakeWorkMem(t, pathDir)
+	state, err := bridgeHealthState(context.Background(), workMemBridge(t, nil), time.Second)
+	if err != nil || state.WorkMem == nil || !state.WorkMem.Found || state.WorkMem.Path != path || state.WorkMem.Version != "" {
+		t.Fatalf("%+v %v", state.WorkMem, err)
+	}
+	if _, err := os.Stat(path + ".version-asked"); !os.IsNotExist(err) {
+		t.Fatal("health started WorkMem for its version")
+	}
+}
+
+func TestBridgeStatusRetriesFailedVersion(t *testing.T) {
+	pathDir, _ := isolateWorkMemLookup(t)
+	path := writeFakeWorkMem(t, pathDir)
+	if err := os.WriteFile(path+".version-broken", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := workMemBridge(t, nil)
+	state, err := BridgeStatus(context.Background(), c)
+	if err != nil || !state.WorkMem.Found || state.WorkMem.Error == "" {
+		t.Fatalf("broken version: %+v %v", state.WorkMem, err)
+	}
+	if err := os.Remove(path + ".version-broken"); err != nil {
+		t.Fatal(err)
+	}
+	state, err = BridgeStatus(context.Background(), c)
+	if err != nil || state.WorkMem.Version != "work-memory 9.9.9" || state.WorkMem.Error != "" {
+		t.Fatalf("a transient failure was cached: %+v %v", state.WorkMem, err)
+	}
+}
+
+func TestBridgeStatusAsksVersionOnceForConcurrentRequests(t *testing.T) {
+	pathDir, _ := isolateWorkMemLookup(t)
+	path := writeFakeWorkMem(t, pathDir)
+	if err := os.WriteFile(path+".version-slow", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := workMemBridge(t, nil)
+	var wg sync.WaitGroup
+	versions := make([]string, 4)
+	for i := range versions {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if state, err := BridgeStatus(context.Background(), c); err == nil && state.WorkMem != nil {
+				versions[i] = state.WorkMem.Version
+			}
+		}()
+	}
+	wg.Wait()
+	asked, err := os.ReadFile(path + ".version-asked")
+	if err != nil || strings.Count(string(asked), "x") != 1 {
+		t.Fatalf("version asked %q times: %v", asked, err)
+	}
+	for _, version := range versions {
+		if version != "work-memory 9.9.9" {
+			t.Fatalf("versions=%q", versions)
+		}
+	}
+}
+
+func TestWorkMemEndpointRequiresToken(t *testing.T) {
+	c := bridgeConfig(t)
+	req, _ := http.NewRequest(http.MethodPost, "http://unix"+workMemEndpoint, strings.NewReader(`{"args":["a"],"timeout_seconds":1}`))
+	w := httptest.NewRecorder()
+	BridgeHandler(c).ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("HTTP %d", w.Code)
+	}
+}
+
+func TestFormatBridgeStatusExplainsWorkMem(t *testing.T) {
+	for _, tc := range []struct {
+		state *WorkMemState
+		want  string
+	}{
+		{nil, "restart the bridge"},
+		{&WorkMemState{Error: "WorkMem CLI not found on the Mac"}, "WorkMem: not found: WorkMem CLI not found on the Mac"},
+		{&WorkMemState{Found: true, Path: "/wm", Version: "work-memory 1"}, "WorkMem: work-memory 1 at /wm"},
+		{&WorkMemState{Found: true, Path: "/wm", Error: "exit status 1"}, "WorkMem: found at /wm, version unknown: exit status 1"},
+	} {
+		if line := FormatBridgeStatus(BridgeState{WorkMem: tc.state}); !strings.Contains(line, tc.want) {
+			t.Fatalf("%+v: %s", tc.state, line)
+		}
+	}
+}
+
 func TestBridgeStatusReportsWorkMemVersion(t *testing.T) {
 	pathDir, _ := isolateWorkMemLookup(t)
 	c := workMemBridge(t, nil)
 	state, err := BridgeStatus(context.Background(), c)
-	if err != nil || state.WorkMem.Found || state.WorkMem.Error == "" {
+	if err != nil || state.WorkMem == nil || state.WorkMem.Found || state.WorkMem.Error == "" {
 		t.Fatalf("absent WorkMem: %+v %v", state.WorkMem, err)
 	}
 	path := writeFakeWorkMem(t, pathDir)
@@ -315,5 +524,25 @@ func TestDecodeWorkMemAnswerSeparatesRefusalsFromFailures(t *testing.T) {
 	reply, err := decodeWorkMemAnswer(http.StatusOK, []byte(`{"stdout":"b2s=","stderr":"","exit_code":2}`))
 	if err != nil || string(reply.Stdout) != "ok" || reply.ExitCode != 2 {
 		t.Fatalf("%+v %v", reply, err)
+	}
+}
+
+func TestWorkMemCancelledCallIsNotAnExitCode(t *testing.T) {
+	pathDir, _ := isolateWorkMemLookup(t)
+	path := writeFakeWorkMem(t, pathDir)
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(200*time.Millisecond, cancel)
+	reply, err := runLocalWorkMem(ctx, path, workMemRequest{Args: []string{"sleep"}, TimeoutSeconds: 30})
+	if err == nil || !strings.Contains(err.Error(), "cancelled") {
+		t.Fatalf("reply=%+v err=%v", reply, err)
+	}
+}
+
+func TestWorkMemPostToMissingSocketIsUnavailable(t *testing.T) {
+	c := bridgeConfig(t)
+	c.Bridge.Socket = filepath.Join(t.TempDir(), "absent.sock")
+	_, err := postWorkMem(context.Background(), c, workMemRequest{Args: []string{"a"}, TimeoutSeconds: 1})
+	if !errors.Is(err, ErrWorkMemUnavailable) {
+		t.Fatalf("err=%v", err)
 	}
 }

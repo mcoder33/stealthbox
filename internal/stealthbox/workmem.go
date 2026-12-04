@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -36,6 +38,9 @@ const (
 	// The VM waits this much longer than the command for the transfer.
 	workMemTransferMargin = 15 * time.Second
 	workMemVersionTimeout = 5 * time.Second
+	workMemProbeTimeout   = 5 * time.Second
+	// bridge-status asks /health for the version; other health checks only look WorkMem up.
+	workMemVersionQuery = "workmem_version=1"
 )
 
 // ErrWorkMemUnavailable means the call never reached WorkMem: the bridge or
@@ -121,11 +126,12 @@ func isExecutableFile(path string) bool {
 	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0
 }
 
-// workMemVersions remembers `--version` per installed file, so health checks
-// before every run do not start WorkMem.
+// workMemVersions remembers successful `--version` answers per installed
+// file for bridge-status. Concurrent requests share one run.
 type workMemVersions struct {
-	mu    sync.Mutex
-	known map[workMemFile]WorkMemState
+	mu      sync.Mutex
+	known   map[workMemFile]string
+	pending map[workMemFile]*workMemVersionCall
 }
 
 type workMemFile struct {
@@ -134,44 +140,81 @@ type workMemFile struct {
 	modTime time.Time
 }
 
-func (v *workMemVersions) state(ctx context.Context, wm *WorkMemConfig) WorkMemState {
+type workMemVersionCall struct {
+	done    chan struct{}
+	version string
+	err     error
+}
+
+func newWorkMemVersions() *workMemVersions {
+	return &workMemVersions{known: make(map[workMemFile]string), pending: make(map[workMemFile]*workMemVersionCall)}
+}
+
+// state finds WorkMem without starting it; withVersion also asks for its version.
+func (v *workMemVersions) state(ctx context.Context, wm *WorkMemConfig, withVersion bool) WorkMemState {
 	path, err := findWorkMem(wm)
 	if err != nil {
 		return WorkMemState{Error: err.Error()}
 	}
+	state := WorkMemState{Found: true, Path: path}
+	if withVersion {
+		if state.Version, err = v.version(ctx, path); err != nil {
+			state.Error = err.Error()
+		}
+	}
+	return state
+}
+
+func (v *workMemVersions) version(ctx context.Context, path string) (string, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return WorkMemState{Error: err.Error()}
+		return "", err
 	}
 	file := workMemFile{path, info.Size(), info.ModTime()}
 	v.mu.Lock()
-	defer v.mu.Unlock()
-	if state, ok := v.known[file]; ok {
-		return state
+	if version, ok := v.known[file]; ok {
+		v.mu.Unlock()
+		return version, nil
 	}
-	state := WorkMemState{Found: true, Path: path}
-	state.Version, err = workMemVersion(ctx, path)
-	if err != nil {
-		state.Error = err.Error()
+	call, running := v.pending[file]
+	if !running {
+		call = &workMemVersionCall{done: make(chan struct{})}
+		v.pending[file] = call
+		go v.ask(file, call)
 	}
-	if v.known == nil {
-		v.known = make(map[workMemFile]WorkMemState)
+	v.mu.Unlock()
+	select {
+	case <-call.done:
+		return call.version, call.err
+	case <-ctx.Done():
+		return "", ctx.Err()
 	}
-	v.known[file] = state
-	return state
+}
+
+// ask has its own timeout, so one caller giving up does not fail the others.
+// Only a successful answer is remembered.
+func (v *workMemVersions) ask(file workMemFile, call *workMemVersionCall) {
+	call.version, call.err = workMemVersion(context.Background(), file.path)
+	v.mu.Lock()
+	delete(v.pending, file)
+	if call.err == nil {
+		v.known[file] = call.version
+	}
+	v.mu.Unlock()
+	close(call.done)
 }
 
 func workMemVersion(ctx context.Context, path string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, workMemVersionTimeout)
 	defer cancel()
+	var out bytes.Buffer
 	cmd := exec.CommandContext(ctx, path, "--version")
 	cmd.Env = append(os.Environ(), workMemCaller)
-	cmd.WaitDelay = time.Second
-	out, err := cmd.Output()
-	if err != nil {
+	cmd.Stdout = &out
+	if err := runNoninteractiveCommand(ctx, cmd); err != nil {
 		return "", fmt.Errorf("work-memory --version: %w", err)
 	}
-	version, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
+	version, _, _ := strings.Cut(strings.TrimSpace(out.String()), "\n")
 	return version, nil
 }
 
@@ -213,26 +256,34 @@ func runLocalWorkMem(ctx context.Context, path string, req workMemRequest) (work
 	cmd.Env = append(os.Environ(), workMemCaller)
 	cmd.Stdin = bytes.NewReader(req.Stdin)
 	cmd.Stdout, cmd.Stderr = stdout, stderr
-	cmd.WaitDelay = 2 * time.Second
-	err := cmd.Run()
+	// The process group goes with the timeout: WorkMem may start ssh or rsync.
+	err := runNoninteractiveCommand(ctx, cmd)
 	switch {
 	case stdout.exceeded || stderr.exceeded:
 		return workMemReply{}, fmt.Errorf("WorkMem output exceeds %d MiB", workMemMaxOutput>>20)
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
 		return workMemReply{}, fmt.Errorf("WorkMem timed out after %s", timeout)
+	case ctx.Err() != nil:
+		// The VM disconnected or the bridge is stopping: the kill is not WorkMem's answer.
+		return workMemReply{}, fmt.Errorf("WorkMem call was cancelled: %w", ctx.Err())
 	}
 	reply := workMemReply{Stdout: stdout.buf.Bytes(), Stderr: stderr.buf.Bytes()}
 	var exit *exec.ExitError
 	switch {
 	case errors.As(err, &exit):
-		reply.ExitCode = exit.ExitCode()
-		if reply.ExitCode < 1 {
-			reply.ExitCode = 1
-		}
+		reply.ExitCode = shellExitCode(exit)
 	case err != nil:
 		return workMemReply{}, fmt.Errorf("WorkMem could not run: %w", err)
 	}
 	return reply, nil
+}
+
+// shellExitCode reports a signal as 128 + its number, as shells do.
+func shellExitCode(exit *exec.ExitError) int {
+	if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		return 128 + int(status.Signal())
+	}
+	return exit.ExitCode()
 }
 
 // workMemOutput stops the command once its output passes the limit.
@@ -253,21 +304,32 @@ func (b *workMemOutput) Write(p []byte) (int, error) {
 }
 
 // RunWorkMem runs on the VM: it sends one WorkMem call to the Mac bridge and
-// writes the command's output. A non-zero exit returns *ExitError; a call that
-// never reached WorkMem wraps ErrWorkMemUnavailable.
+// writes the command's output. A non-zero exit returns *ExitError. The error
+// wraps ErrWorkMemUnavailable only when WorkMem certainly did not start.
 func RunWorkMem(ctx context.Context, c Config, args []string, stdin io.Reader, timeout time.Duration, stdout, stderr io.Writer) error {
 	if !c.Bridge.Enabled {
 		return fmt.Errorf("%w: the Mac bridge is disabled in this profile", ErrWorkMemUnavailable)
 	}
-	input, err := readWorkMemStdin(ctx, stdin)
-	if err != nil {
-		return err
-	}
-	req := workMemRequest{Args: args, Stdin: input, TimeoutSeconds: int(math.Ceil(timeout.Seconds()))}
+	req := workMemRequest{Args: args, TimeoutSeconds: int(math.Ceil(timeout.Seconds()))}
 	if err := req.validate(); err != nil {
 		return err
 	}
-	reply, err := postWorkMem(ctx, c, req, timeout+workMemTransferMargin)
+	deadline := time.Now().Add(timeout)
+	ctx, cancel := context.WithDeadline(ctx, deadline.Add(workMemTransferMargin))
+	defer cancel()
+	input, err := readWorkMemStdin(ctx, stdin, deadline)
+	if err != nil {
+		return err
+	}
+	// Reading stdin used part of the budget; WorkMem gets the rest.
+	req.Stdin, req.TimeoutSeconds = input, max(1, int(math.Ceil(time.Until(deadline).Seconds())))
+	if err := req.validate(); err != nil {
+		return err
+	}
+	if err := workMemReachable(ctx, c); err != nil {
+		return err
+	}
+	reply, err := postWorkMem(ctx, c, req)
 	if err != nil {
 		return err
 	}
@@ -282,9 +344,11 @@ func RunWorkMem(ctx context.Context, c Config, args []string, stdin io.Reader, t
 	return nil
 }
 
-// readWorkMemStdin gives up with ctx, so an open stdin that never ends does
-// not hang a hook. It reads one byte past the limit for validate to refuse.
-func readWorkMemStdin(ctx context.Context, stdin io.Reader) ([]byte, error) {
+// readWorkMemStdin waits for stdin until deadline, so an open stdin without
+// EOF cannot hold a hook. A read that never ends stays blocked in its
+// goroutine until the CLI exits. It reads one byte past the limit for validate
+// to refuse.
+func readWorkMemStdin(ctx context.Context, stdin io.Reader, deadline time.Time) ([]byte, error) {
 	if stdin == nil {
 		return nil, nil
 	}
@@ -297,34 +361,53 @@ func readWorkMemStdin(ctx context.Context, stdin io.Reader) ([]byte, error) {
 		data, err := io.ReadAll(io.LimitReader(stdin, workMemMaxStdin+1))
 		done <- result{data, err}
 	}()
+	wait := time.NewTimer(time.Until(deadline))
+	defer wait.Stop()
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, fmt.Errorf("WorkMem stdin: %w", ctx.Err())
+	case <-wait.C:
+		return nil, errors.New("WorkMem stdin was not closed within the timeout; close it or redirect from /dev/null")
 	case r := <-done:
 		return r.data, r.err
 	}
 }
 
-func postWorkMem(ctx context.Context, c Config, req workMemRequest, wait time.Duration) (workMemReply, error) {
+// workMemReachable asks the bridge before sending the call, so a refusal here
+// proves that WorkMem did not start.
+func workMemReachable(ctx context.Context, c Config) error {
+	state, err := bridgeHealthState(ctx, c, workMemProbeTimeout)
+	if err != nil {
+		return fmt.Errorf("%w: Mac bridge unreachable: %v", ErrWorkMemUnavailable, err)
+	}
+	// A bridge without the workmem field predates it and answers the call with 404.
+	if state.WorkMem != nil && !state.WorkMem.Found {
+		return fmt.Errorf("%w: %s", ErrWorkMemUnavailable, state.WorkMem.Error)
+	}
+	return nil
+}
+
+func postWorkMem(ctx context.Context, c Config, req workMemRequest) (workMemReply, error) {
 	body, _ := json.Marshal(req) // strings, bytes and an int always encode
-	ctx, cancel := context.WithTimeout(ctx, wait)
-	defer cancel()
 	httpReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix"+workMemEndpoint, bytes.NewReader(body))
 	httpReq.Header.Set("Authorization", "Bearer "+c.Bridge.Token)
 	httpReq.Header.Set("Content-Type", "application/json")
 	client := c.bridgeClient()
-	client.Transport.(*http.Transport).ResponseHeaderTimeout = wait
+	if deadline, ok := ctx.Deadline(); ok {
+		client.Transport.(*http.Transport).ResponseHeaderTimeout = time.Until(deadline)
+	}
 	res, err := client.Do(httpReq)
 	if err != nil {
-		if ctx.Err() != nil {
-			return workMemReply{}, fmt.Errorf("WorkMem call outcome unknown: no answer within %s: %w", wait, err)
+		var op *net.OpError
+		if errors.As(err, &op) && op.Op == "dial" {
+			return workMemReply{}, fmt.Errorf("%w: Mac bridge unreachable: %v", ErrWorkMemUnavailable, err)
 		}
-		return workMemReply{}, fmt.Errorf("%w: Mac bridge unreachable: %v", ErrWorkMemUnavailable, err)
+		return workMemReply{}, fmt.Errorf("WorkMem call outcome unknown, the command may have run: %w", err)
 	}
 	defer res.Body.Close()
 	answer, err := io.ReadAll(io.LimitReader(res.Body, workMemMaxReply+1))
 	if err != nil || len(answer) > workMemMaxReply {
-		return workMemReply{}, errors.New("WorkMem answer was cut short or is too large")
+		return workMemReply{}, errors.New("WorkMem call outcome unknown: the answer was cut short or is too large")
 	}
 	return decodeWorkMemAnswer(res.StatusCode, answer)
 }
@@ -354,8 +437,8 @@ func workMemGuide(ctx context.Context, c Config) string {
 	if !c.Bridge.Enabled {
 		return ""
 	}
-	state, err := bridgeHealthState(ctx, c)
-	if err != nil || !state.WorkMem.Found {
+	state, err := bridgeHealthState(ctx, c, 2*time.Second)
+	if err != nil || state.WorkMem == nil || !state.WorkMem.Found {
 		return ""
 	}
 	return " WorkMem memory lives on the Mac; call it from the VM with `stealthbox workmem -- <command>`."

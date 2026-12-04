@@ -107,7 +107,7 @@ func BridgeHandler(c Config) http.Handler {
 }
 
 func bridgeHandler(c Config, queue *runnerQueue) http.Handler {
-	workMem := &workMemVersions{}
+	workMem := newWorkMemVersions()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		supplied := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if len(c.Bridge.Token) < 32 || subtle.ConstantTimeCompare([]byte(supplied), []byte(c.Bridge.Token)) != 1 {
@@ -117,7 +117,7 @@ func bridgeHandler(c Config, queue *runnerQueue) http.Handler {
 		switch r.Method + " " + r.URL.Path {
 		case "GET /health":
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "allow_exec": c.Bridge.AllowExec, "allow_sessions": c.Bridge.AllowSessions, "workmem": workMem.state(r.Context(), c.Bridge.WorkMem), "config_hash": configHash(c)})
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "allow_exec": c.Bridge.AllowExec, "allow_sessions": c.Bridge.AllowSessions, "workmem": workMem.state(r.Context(), c.Bridge.WorkMem, r.URL.RawQuery == workMemVersionQuery), "config_hash": configHash(c)})
 		case "GET " + pastedImageEndpoint:
 			servePastedImage(w, r)
 		case "GET /file":
@@ -629,7 +629,8 @@ func configHash(c Config) string {
 	if transport := os.Getenv("STEALTHBOX_SSH_CONFIG"); transport != "" {
 		b = append(append(b, 0), transport...)
 	}
-	h := sha256.Sum256(append(b, []byte("per-session-forward-v1")...))
+	// Bump the salt when the bridge gains an endpoint: bridge-start then refreshes an idle older daemon.
+	h := sha256.Sum256(append(b, []byte("workmem-v2")...))
 	return fmt.Sprintf("%x", h)
 }
 
