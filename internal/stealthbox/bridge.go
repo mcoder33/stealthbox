@@ -107,6 +107,10 @@ func BridgeHandler(c Config) http.Handler {
 }
 
 func bridgeHandler(c Config, queue *runnerQueue) http.Handler {
+	return bridgeServiceHandler(c, queue, newWorkMemVersions(context.Background()))
+}
+
+func bridgeServiceHandler(c Config, queue *runnerQueue, workMem *workMemVersions) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		supplied := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if len(c.Bridge.Token) < 32 || subtle.ConstantTimeCompare([]byte(supplied), []byte(c.Bridge.Token)) != 1 {
@@ -116,7 +120,7 @@ func bridgeHandler(c Config, queue *runnerQueue) http.Handler {
 		switch r.Method + " " + r.URL.Path {
 		case "GET /health":
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "allow_exec": c.Bridge.AllowExec, "allow_sessions": c.Bridge.AllowSessions, "config_hash": configHash(c)})
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "allow_exec": c.Bridge.AllowExec, "allow_sessions": c.Bridge.AllowSessions, "workmem": workMem.state(r.Context(), c.Bridge.WorkMem, r.URL.RawQuery == workMemVersionQuery), "config_hash": configHash(c)})
 		case "GET " + pastedImageEndpoint:
 			servePastedImage(w, r)
 		case "GET /file":
@@ -125,6 +129,8 @@ func bridgeHandler(c Config, queue *runnerQueue) http.Handler {
 			serveBridgeRun(w, r, c, queue)
 		case "POST " + macSessionEndpoint:
 			serveMacSession(w, r, c)
+		case "POST " + workMemEndpoint:
+			serveWorkMem(w, r, c)
 		default:
 			http.NotFound(w, r)
 		}
@@ -414,7 +420,10 @@ func serveManagedBridge(ctx context.Context, c Config, ready chan<- struct{}, st
 	if err = os.Chmod(socket, 0600); err != nil {
 		return err
 	}
-	handler := BridgeHandler(c)
+	// Version checks end with the service, and shutdown waits for them.
+	workMem := newWorkMemVersions(ctx)
+	defer workMem.wait()
+	handler := bridgeServiceHandler(c, &runnerQueue{waiting: make(map[string][]chan struct{})}, workMem)
 	var activity sync.Mutex
 	activeRequests := 0
 	draining := false
@@ -441,7 +450,7 @@ func serveManagedBridge(ctx context.Context, c Config, ready chan<- struct{}, st
 			stop()
 			return
 		}
-		if (r.URL.Path == "/run" || r.URL.Path == macSessionEndpoint) && r.Method == http.MethodPost ||
+		if (r.URL.Path == "/run" || r.URL.Path == macSessionEndpoint || r.URL.Path == workMemEndpoint) && r.Method == http.MethodPost ||
 			(r.URL.Path == "/file" || r.URL.Path == pastedImageEndpoint) && r.Method == http.MethodGet {
 			activity.Lock()
 			if draining {
@@ -626,7 +635,8 @@ func configHash(c Config) string {
 	if transport := os.Getenv("STEALTHBOX_SSH_CONFIG"); transport != "" {
 		b = append(append(b, 0), transport...)
 	}
-	h := sha256.Sum256(append(b, []byte("per-session-forward-v1")...))
+	// Bump the salt when the bridge gains an endpoint: bridge-start then refreshes an idle older daemon.
+	h := sha256.Sum256(append(b, []byte("workmem-v2")...))
 	return fmt.Sprintf("%x", h)
 }
 

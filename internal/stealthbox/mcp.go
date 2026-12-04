@@ -116,12 +116,7 @@ func dispatchMCP(ctx context.Context, c Config, scope MCPScope, req mcpRequest, 
 	resp := mcpResponse{JSONRPC: "2.0", ID: req.ID}
 	switch req.Method {
 	case "initialize":
-		resp.Result = map[string]any{
-			"protocolVersion": protocol,
-			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]string{"name": "stealthbox", "version": BuildVersion},
-			"instructions":    Guide(scope.Project, scope.Runner),
-		}
+		resp.Result = mcpInitializeResult(protocol, "stealthbox", Guide(scope.Project, scope.Runner)+workMemGuide(ctx, c))
 	case "ping":
 		resp.Result = map[string]any{}
 	case "tools/list":
@@ -132,6 +127,15 @@ func dispatchMCP(ctx context.Context, c Config, scope MCPScope, req mcpRequest, 
 		return mcpError(req.ID, -32601, "method not found")
 	}
 	return resp
+}
+
+func mcpInitializeResult(protocol, server, instructions string) map[string]any {
+	return map[string]any{
+		"protocolVersion": protocol,
+		"capabilities":    map[string]any{"tools": map[string]any{}},
+		"serverInfo":      map[string]string{"name": server, "version": BuildVersion},
+		"instructions":    instructions,
+	}
 }
 
 func mcpTools(c Config, scope MCPScope) any {

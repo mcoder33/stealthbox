@@ -56,9 +56,11 @@ type BridgeConfig struct {
 	Token        string `json:"token,omitempty"`
 	AllowExec    bool   `json:"allow_exec"`
 	// AllowSessions lets VM agents ask live agent sessions on the Mac.
-	AllowSessions  bool  `json:"allow_sessions,omitempty"`
-	TimeoutSeconds int   `json:"timeout_seconds,omitempty"`
-	MaxBytes       int64 `json:"max_bytes,omitempty"`
+	AllowSessions bool `json:"allow_sessions,omitempty"`
+	// WorkMem configures the link to the WorkMem CLI on the Mac.
+	WorkMem        *WorkMemConfig `json:"workmem,omitempty"`
+	TimeoutSeconds int            `json:"timeout_seconds,omitempty"`
+	MaxBytes       int64          `json:"max_bytes,omitempty"`
 }
 
 func DefaultConfig() (Config, error) {
@@ -110,6 +112,9 @@ func (c Config) Validate() error {
 	}
 	if c.Bridge.Enabled && (len(c.Bridge.Token) < 32 || c.Bridge.Socket == "") {
 		return fmt.Errorf("enabled bridge needs a socket and a token of at least 32 characters")
+	}
+	if err := c.Bridge.WorkMem.validate(); err != nil {
+		return err
 	}
 	if c.Bridge.TimeoutSeconds < 0 || c.Bridge.MaxBytes < 0 {
 		return fmt.Errorf("bridge limits must not be negative")

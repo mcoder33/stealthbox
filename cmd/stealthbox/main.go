@@ -26,25 +26,16 @@ func main() {
 	defer cancel()
 	if err := run(ctx, os.Args[1:]); err != nil {
 		if errors.Is(err, context.Canceled) {
-			if errors.Is(err, stealthbox.ErrSessionOutcomeUnknown) {
+			if errors.Is(err, stealthbox.ErrSessionOutcomeUnknown) || errors.Is(err, stealthbox.ErrWorkMemOutcomeUnknown) {
 				fmt.Fprintln(os.Stderr, "stealthbox:", err)
 			}
 			os.Exit(130)
 		}
-		fmt.Fprintln(os.Stderr, "stealthbox:", err)
-		var remote *stealthbox.ExitError
-		if errors.As(err, &remote) {
-			os.Exit(remote.Code)
+		code, report := failureExit(err)
+		if report {
+			fmt.Fprintln(os.Stderr, "stealthbox:", err)
 		}
-		var e *exec.ExitError
-		if errors.As(err, &e) {
-			code := e.ExitCode()
-			if code < 1 {
-				code = 1
-			}
-			os.Exit(code)
-		}
-		os.Exit(1)
+		os.Exit(code)
 	}
 }
 func configDefault() (string, error) {
@@ -93,6 +84,9 @@ func run(ctx context.Context, args []string) error {
 	if args[0] == "handshake" {
 		fmt.Println(stealthbox.Handshake())
 		return nil
+	}
+	if args[0] == "workmem" {
+		return runWorkMemCommand(ctx, args[1:], def)
 	}
 	if args[0] == "session" || args[0] == "session-vm" {
 		return runSessionCommand(ctx, args[1:], def, args[0] == "session-vm")
@@ -427,11 +421,11 @@ func run(ctx context.Context, args []string) error {
 			fmt.Println("Would check bridge status")
 			return nil
 		}
-		s, e := stealthbox.BridgeStatus(ctx, c)
+		s, e := stealthbox.BridgeStatusWithWorkMemVersion(ctx, c)
 		if e != nil {
 			return e
 		}
-		fmt.Printf("Local Mac bridge daemon: healthy; direct execution=%t; Mac session dialogue=%t. VM connectivity was not checked.\n", s.AllowExec, s.AllowSessions)
+		fmt.Println(stealthbox.FormatBridgeStatus(s))
 		return nil
 	case "mcp-service":
 		if *dry || len(f.Args()) != 1 {
@@ -667,7 +661,7 @@ func usage() {
   stealthbox config [--edit]          Show redacted config or edit with EDITOR
   stealthbox list                     List workspace and optional named profiles
   stealthbox list --discover          Discover checkout paths under Projects
-` + sessionUsage + `  stealthbox source import|export --path REL --plan FILE [--delete]
+` + sessionUsage + workMemUsage + `  stealthbox source import|export --path REL --plan FILE [--delete]
                                      Preview local → VM / VM → local transfer; source files stay unchanged
   stealthbox source apply --plan FILE Apply reviewed plan only if both sides are unchanged
   stealthbox mcp                      MCP stdio tools for manual integrations

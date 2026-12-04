@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,45 +17,111 @@ import (
 )
 
 type BridgeState struct {
-	OK            bool   `json:"ok"`
-	AllowExec     bool   `json:"allow_exec"`
-	AllowSessions bool   `json:"allow_sessions"`
-	ConfigHash    string `json:"config_hash"`
+	OK            bool `json:"ok"`
+	AllowExec     bool `json:"allow_exec"`
+	AllowSessions bool `json:"allow_sessions"`
+	// WorkMem is nil when the running bridge predates WorkMem support.
+	WorkMem    *WorkMemState `json:"workmem,omitempty"`
+	ConfigHash string        `json:"config_hash"`
 }
 
-func BridgeStatus(ctx context.Context, c Config) (BridgeState, error) {
+// FormatBridgeStatus describes a healthy local bridge for the owner.
+func FormatBridgeStatus(s BridgeState) string {
+	return fmt.Sprintf("Local Mac bridge daemon: healthy; direct execution=%t; Mac session dialogue=%t. VM connectivity was not checked.\n%s",
+		s.AllowExec, s.AllowSessions, formatWorkMemStatus(s.WorkMem))
+}
+
+func formatWorkMemStatus(wm *WorkMemState) string {
+	switch {
+	case wm == nil:
+		return "WorkMem: unknown: the running bridge predates WorkMem support; restart the bridge"
+	case !wm.Found:
+		return "WorkMem: not found: " + wm.Error
+	case wm.Error != "":
+		return fmt.Sprintf("WorkMem: found at %s, version unknown: %s", wm.Path, wm.Error)
+	}
+	return fmt.Sprintf("WorkMem: %s at %s", wm.Version, wm.Path)
+}
+
+// bridgeHealthState asks the bridge reachable from this side for its state.
+func bridgeHealthState(ctx context.Context, c Config, probe time.Duration) (BridgeState, error) {
+	ctx, cancel := context.WithTimeout(ctx, probe)
+	defer cancel()
+	return readBridgeHealth(ctx, c.bridgeClient(), c.Bridge.Token, "")
+}
+
+// bridgeHealthRefusal is a health answer other than HTTP 200.
+type bridgeHealthRefusal struct {
+	Status int
+	Detail string
+}
+
+func (e *bridgeHealthRefusal) Error() string { return fmt.Sprintf("HTTP %d: %s", e.Status, e.Detail) }
+
+// readBridgeHealth returns transport failures as *url.Error and HTTP refusals
+// as *bridgeHealthRefusal.
+func readBridgeHealth(ctx context.Context, client *http.Client, token, query string) (BridgeState, error) {
 	var s BridgeState
-	req, _ := http.NewRequestWithContext(ctx, "GET", "http://unix/health", nil)
-	req.Header.Set("Authorization", "Bearer "+c.Bridge.Token)
-	res, err := bridgeHTTP(c.Bridge.Socket).Do(req)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/health"+query, nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := client.Do(req)
 	if err != nil {
-		switch {
-		case errors.Is(err, os.ErrNotExist):
-			return s, fmt.Errorf("local Mac bridge is not running; use bridge-start: %w", err)
-		case errors.Is(err, syscall.ECONNREFUSED):
-			return s, fmt.Errorf("local Mac bridge socket refused connection; the daemon may have stopped or the socket may be stale; inspect its owner before restarting: %w", err)
-		case errors.Is(err, os.ErrPermission):
-			return s, fmt.Errorf("local Mac bridge socket permission denied; check its owner and permissions: %w", err)
-		default:
-			return s, fmt.Errorf("local Mac bridge status could not be checked: %w", err)
-		}
+		return s, err
 	}
 	defer res.Body.Close()
-	if res.StatusCode != 200 {
-		if res.StatusCode == http.StatusUnauthorized {
-			return s, fmt.Errorf("local Mac bridge rejected credentials (HTTP 401); use the configuration matching the running daemon")
-		}
+	if res.StatusCode != http.StatusOK {
 		detail, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-		return s, fmt.Errorf("local Mac bridge status: HTTP %d: %s", res.StatusCode, strings.TrimSpace(string(detail)))
+		return s, &bridgeHealthRefusal{res.StatusCode, strings.TrimSpace(string(detail))}
 	}
-	err = json.NewDecoder(res.Body).Decode(&s)
-	if err != nil {
-		return s, fmt.Errorf("local Mac bridge returned an invalid health response: %w", err)
+	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&s); err != nil {
+		return s, fmt.Errorf("invalid health response: %w", err)
 	}
 	if !s.OK {
-		return s, fmt.Errorf("local Mac bridge reports unhealthy")
+		return s, errors.New("bridge reports unhealthy")
 	}
-	return s, err
+	return s, nil
+}
+
+// BridgeStatus checks the local daemon without starting WorkMem.
+func BridgeStatus(ctx context.Context, c Config) (BridgeState, error) {
+	return localBridgeStatus(ctx, c, "")
+}
+
+// BridgeStatusWithWorkMemVersion also asks WorkMem for its version, for the owner's status line.
+func BridgeStatusWithWorkMemVersion(ctx context.Context, c Config) (BridgeState, error) {
+	return localBridgeStatus(ctx, c, "?"+workMemVersionQuery)
+}
+
+func localBridgeStatus(ctx context.Context, c Config, query string) (BridgeState, error) {
+	s, err := readBridgeHealth(ctx, bridgeHTTP(c.Bridge.Socket), c.Bridge.Token, query)
+	if err == nil {
+		return s, nil
+	}
+	var refusal *bridgeHealthRefusal
+	var transport *url.Error
+	switch {
+	case errors.As(err, &refusal) && refusal.Status == http.StatusUnauthorized:
+		return s, fmt.Errorf("local Mac bridge rejected credentials (HTTP 401); use the configuration matching the running daemon")
+	case errors.As(err, &refusal):
+		return s, fmt.Errorf("local Mac bridge status: %w", err)
+	case !errors.As(err, &transport):
+		return s, fmt.Errorf("local Mac bridge: %w", err)
+	}
+	return s, localBridgeSocketError(err)
+}
+
+// localBridgeSocketError explains why the local bridge socket did not answer.
+func localBridgeSocketError(err error) error {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("local Mac bridge is not running; use bridge-start: %w", err)
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return fmt.Errorf("local Mac bridge socket refused connection; the daemon may have stopped or the socket may be stale; inspect its owner before restarting: %w", err)
+	case errors.Is(err, os.ErrPermission):
+		return fmt.Errorf("local Mac bridge socket permission denied; check its owner and permissions: %w", err)
+	default:
+		return fmt.Errorf("local Mac bridge status could not be checked: %w", err)
+	}
 }
 func StopBridgeService(ctx context.Context, c Config) error {
 	return stopBridgeService(ctx, c, false)
