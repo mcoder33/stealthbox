@@ -3,7 +3,6 @@ package stealthbox
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -42,13 +41,11 @@ func TestManagedMCPRelayReconnectsWithoutReopeningClient(t *testing.T) {
 		return state, stop, done
 	}
 	before, stopFirst, firstDone := publish("first")
+	missingExecutable := filepath.Join(t.TempDir(), "missing-stealthbox")
 	open := func(ctx context.Context) (*mcp.ClientSession, error) {
-		state, err := readManagedMCPState(statePath)
+		state, err := discoverManagedMCP(ctx, missingExecutable, testMCPConfig, statePath)
 		if err != nil {
 			return nil, err
-		}
-		if !state.ready(ctx) {
-			return nil, fmt.Errorf("fixture service unavailable")
 		}
 		return connectManagedMCP(ctx, impl, state, scope, mcpHTTPPath)
 	}

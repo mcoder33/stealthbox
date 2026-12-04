@@ -298,7 +298,7 @@ def main():
             assert server == {
                 'type': 'stdio',
                 'command': REMOTE_BIN,
-                'args': ['mcp-stdio', '--config', REMOTE_CONFIG, '--project', '', '--runner', 'local', '--', 'stealthbox'],
+                'args': ['mcp-stdio', '--config', REMOTE_CONFIG, '--project', '', '--runner', 'mac', '--', 'stealthbox'],
             }, server
             assert mcp_service() == (shared_pid, shared_url)
             before = remote('tmux', '-L', 'stealthbox', 'display-message', '-p', '-t', 'stealthbox',
