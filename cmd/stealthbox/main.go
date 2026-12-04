@@ -143,6 +143,7 @@ func run(ctx context.Context, args []string) error {
 	remove := f.Bool("delete", false, "remove project from config; keep files")
 	enableMac := f.Bool("enable-mac", false, "enable Mac runner bridge")
 	allowExec := f.Bool("allow-mac-exec", false, "enable direct Mac command execution")
+	allowSessions := f.Bool("allow-mac-sessions", false, "let VM agents ask live agent sessions on the Mac")
 	on := f.String("on", "vm", "execution host: vm or mac")
 	cwd := f.String("cwd", "", "command directory relative to the selected checkout")
 	noAttach := f.Bool("no-attach", false, "create/select window without attaching (VM command)")
@@ -193,7 +194,7 @@ func run(ctx context.Context, args []string) error {
 		return stealthbox.NormalizeLocalWorkspaceRoots(c)
 	}
 	newProfile := func() (stealthbox.Config, error) {
-		return newWorkspaceProfile(*config, *host, *vmRoot, visited["vm-root"], *enableMac, *allowExec, applyWorkspaceFlags)
+		return newWorkspaceProfile(*config, *host, *vmRoot, visited["vm-root"], *enableMac, *allowExec, *allowSessions, applyWorkspaceFlags)
 	}
 	switch args[0] {
 	case "init":
@@ -430,7 +431,7 @@ func run(ctx context.Context, args []string) error {
 		if e != nil {
 			return e
 		}
-		fmt.Printf("Local Mac bridge daemon: healthy; direct execution=%t. VM connectivity was not checked.\n", s.AllowExec)
+		fmt.Printf("Local Mac bridge daemon: healthy; direct execution=%t; Mac session dialogue=%t. VM connectivity was not checked.\n", s.AllowExec, s.AllowSessions)
 		return nil
 	case "mcp-service":
 		if *dry || len(f.Args()) != 1 {
@@ -632,7 +633,7 @@ func usage() {
   stealthbox                         Prepare and resume your remote tmux workspace
   stealthbox connect --direct        macOS: reach the SSH first hop over the physical LAN
   stealthbox settings [--config PATH] Optional settings and diagnostics (alias: tui)
-  stealthbox init --host dev-vm [--runner local|vm] [--allow-mac-exec]
+  stealthbox init --host dev-vm [--runner local|vm] [--allow-mac-exec] [--allow-mac-sessions]
   stealthbox serena-catalog /absolute/path/to/serena   Print the installed Serena tool catalog on the VM
   stealthbox config --serena-manifest FILE|off        Enable or disable shared worktree Serena
   stealthbox config --vm-root '~/Projects' --local-root ~/Projects --runner-root ~/.local/share/stealthbox/runners --shell-integration

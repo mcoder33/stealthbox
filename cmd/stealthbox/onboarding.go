@@ -13,7 +13,7 @@ import (
 	"github.com/mcoder33/stealthbox/internal/stealthbox"
 )
 
-func newWorkspaceProfile(path, host, vmRoot string, vmRootSet, enableMac, allowExec bool, apply func(*stealthbox.Config) error) (stealthbox.Config, error) {
+func newWorkspaceProfile(path, host, vmRoot string, vmRootSet, enableMac, allowExec, allowSessions bool, apply func(*stealthbox.Config) error) (stealthbox.Config, error) {
 	if host == "" && !(vmRootSet && vmRoot == "") {
 		return stealthbox.Config{}, fmt.Errorf("provide your SSH alias with --host")
 	}
@@ -32,6 +32,7 @@ func newWorkspaceProfile(path, host, vmRoot string, vmRootSet, enableMac, allowE
 	}
 	c.Bridge.Enabled = c.Bridge.Enabled || enableMac
 	c.Bridge.AllowExec = allowExec
+	c.Bridge.AllowSessions = allowSessions
 	return c, c.Validate()
 }
 

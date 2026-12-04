@@ -219,8 +219,7 @@ func listSessionProviders(ctx context.Context, c Config, diagnostics io.Writer, 
 }
 
 func askVMSession(ctx context.Context, c Config, target string, stdin io.Reader) (sessionReply, error) {
-	agent, id, err := parseSessionTarget(target)
-	if err != nil {
+	if _, _, err := parseSessionTarget(target); err != nil {
 		return sessionReply{}, err
 	}
 	data, err := io.ReadAll(stdin)
@@ -231,14 +230,24 @@ func askVMSession(ctx context.Context, c Config, target string, stdin io.Reader)
 	if err := json.Unmarshal(data, &request); err != nil || strings.TrimSpace(request.Message) == "" {
 		return sessionReply{}, fmt.Errorf("incomplete or invalid VM session request")
 	}
+	return askSession(ctx, c, target, request.Message)
+}
+
+// askSession delivers one message to a live local session in scope of c and
+// waits for its answer.
+func askSession(ctx context.Context, c Config, target, message string) (sessionReply, error) {
+	agent, id, err := parseSessionTarget(target)
+	if err != nil {
+		return sessionReply{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return sessionReply{}, err
 	}
 	var answer string
 	if agent == "codex" {
-		answer, err = askCodexSession(ctx, c, id, request.Message)
+		answer, err = askCodexSession(ctx, c, id, message)
 	} else {
-		answer, err = askClaudeSession(ctx, c, id, request.Message)
+		answer, err = askClaudeSession(ctx, c, id, message)
 	}
 	if err != nil {
 		return sessionReply{}, fmt.Errorf("ask %s: %w", target, err)

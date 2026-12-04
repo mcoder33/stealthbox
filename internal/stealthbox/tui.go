@@ -208,17 +208,17 @@ func TUI(ctx context.Context, path string) error {
 				pauseTUI(ctx)
 			}
 		case 3:
-			items := []string{fmt.Sprintf("Mac bridge enabled: %t — toggle", c.Bridge.Enabled), fmt.Sprintf("Direct Mac commands: %t — toggle", c.Bridge.AllowExec), "Change timeout", "Start / apply bridge settings", "Stop bridge", "Bridge status", "Back"}
+			items := []string{fmt.Sprintf("Mac bridge enabled: %t — toggle", c.Bridge.Enabled), fmt.Sprintf("Direct Mac commands: %t — toggle", c.Bridge.AllowExec), fmt.Sprintf("VM agents may ask Mac sessions: %t — toggle", c.Bridge.AllowSessions), "Change timeout", "Start / apply bridge settings", "Stop bridge", "Bridge status", "Back"}
 			mi, e := choose(ctx, "Mac-user permissions; NOT a sandbox. Restart connection to apply.", items, 0)
 			if e != nil {
 				return e
 			}
-			if mi < 0 || mi == 6 {
+			if mi < 0 || mi == 7 {
 				continue
 			}
-			if mi >= 3 {
+			if mi >= 4 {
 				switch mi {
-				case 3:
+				case 4:
 					err = EnsureReady(ctx, &c, path, "", os.Stdout)
 					if err == nil {
 						err = StartBridgeService(ctx, c, path, os.Stdout)
@@ -226,13 +226,13 @@ func TUI(ctx context.Context, path string) error {
 					if err == nil {
 						err = WaitRemoteBridge(ctx, c)
 					}
-				case 4:
-					err = StopBridgeService(ctx, c)
 				case 5:
+					err = StopBridgeService(ctx, c)
+				case 6:
 					var state BridgeState
 					state, err = BridgeStatus(ctx, c)
 					if err == nil {
-						fmt.Printf("Local Mac bridge daemon: healthy; direct execution=%t. VM connectivity was not checked.\n", state.AllowExec)
+						fmt.Printf("Local Mac bridge daemon: healthy; direct execution=%t; Mac session dialogue=%t. VM connectivity was not checked.\n", state.AllowExec, state.AllowSessions)
 					}
 				}
 				if err != nil {
@@ -251,6 +251,8 @@ func TUI(ctx context.Context, path string) error {
 			case 1:
 				next.Bridge.AllowExec = !next.Bridge.AllowExec
 			case 2:
+				next.Bridge.AllowSessions = !next.Bridge.AllowSessions
+			case 3:
 				s, e := prompt(ctx, "Command timeout (seconds)", fmt.Sprint(next.Bridge.TimeoutSeconds))
 				if e != nil {
 					return e
