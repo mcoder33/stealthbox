@@ -232,7 +232,7 @@ func TUI(ctx context.Context, path string) error {
 					var state BridgeState
 					state, err = BridgeStatus(ctx, c)
 					if err == nil {
-						fmt.Printf("Local Mac bridge daemon: healthy; direct execution=%t; Mac session dialogue=%t. VM connectivity was not checked.\n", state.AllowExec, state.AllowSessions)
+						fmt.Println(FormatBridgeStatus(state))
 					}
 				}
 				if err != nil {

@@ -16,10 +16,41 @@ import (
 )
 
 type BridgeState struct {
-	OK            bool   `json:"ok"`
-	AllowExec     bool   `json:"allow_exec"`
-	AllowSessions bool   `json:"allow_sessions"`
-	ConfigHash    string `json:"config_hash"`
+	OK            bool         `json:"ok"`
+	AllowExec     bool         `json:"allow_exec"`
+	AllowSessions bool         `json:"allow_sessions"`
+	WorkMem       WorkMemState `json:"workmem"`
+	ConfigHash    string       `json:"config_hash"`
+}
+
+// FormatBridgeStatus describes a healthy local bridge for the owner.
+func FormatBridgeStatus(s BridgeState) string {
+	workMem := "WorkMem: not linked: " + s.WorkMem.Error
+	if s.WorkMem.Found {
+		workMem = fmt.Sprintf("WorkMem: %s at %s", s.WorkMem.Version, s.WorkMem.Path)
+		if s.WorkMem.Error != "" {
+			workMem = fmt.Sprintf("WorkMem: found at %s, version unknown: %s", s.WorkMem.Path, s.WorkMem.Error)
+		}
+	}
+	return fmt.Sprintf("Local Mac bridge daemon: healthy; direct execution=%t; Mac session dialogue=%t. VM connectivity was not checked.\n%s", s.AllowExec, s.AllowSessions, workMem)
+}
+
+// bridgeHealthState asks the bridge reachable from this side for its state.
+func bridgeHealthState(ctx context.Context, c Config) (BridgeState, error) {
+	var s BridgeState
+	probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(probe, http.MethodGet, "http://unix/health", nil)
+	req.Header.Set("Authorization", "Bearer "+c.Bridge.Token)
+	res, err := c.bridgeClient().Do(req)
+	if err != nil {
+		return s, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return s, fmt.Errorf("Mac bridge health: HTTP %d", res.StatusCode)
+	}
+	return s, json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&s)
 }
 
 func BridgeStatus(ctx context.Context, c Config) (BridgeState, error) {

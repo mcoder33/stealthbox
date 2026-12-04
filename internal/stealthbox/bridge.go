@@ -107,6 +107,7 @@ func BridgeHandler(c Config) http.Handler {
 }
 
 func bridgeHandler(c Config, queue *runnerQueue) http.Handler {
+	workMem := &workMemVersions{}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		supplied := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if len(c.Bridge.Token) < 32 || subtle.ConstantTimeCompare([]byte(supplied), []byte(c.Bridge.Token)) != 1 {
@@ -116,7 +117,7 @@ func bridgeHandler(c Config, queue *runnerQueue) http.Handler {
 		switch r.Method + " " + r.URL.Path {
 		case "GET /health":
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "allow_exec": c.Bridge.AllowExec, "allow_sessions": c.Bridge.AllowSessions, "config_hash": configHash(c)})
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "allow_exec": c.Bridge.AllowExec, "allow_sessions": c.Bridge.AllowSessions, "workmem": workMem.state(r.Context(), c.Bridge.WorkMem), "config_hash": configHash(c)})
 		case "GET " + pastedImageEndpoint:
 			servePastedImage(w, r)
 		case "GET /file":
@@ -125,6 +126,8 @@ func bridgeHandler(c Config, queue *runnerQueue) http.Handler {
 			serveBridgeRun(w, r, c, queue)
 		case "POST " + macSessionEndpoint:
 			serveMacSession(w, r, c)
+		case "POST " + workMemEndpoint:
+			serveWorkMem(w, r, c)
 		default:
 			http.NotFound(w, r)
 		}
@@ -441,7 +444,7 @@ func serveManagedBridge(ctx context.Context, c Config, ready chan<- struct{}, st
 			stop()
 			return
 		}
-		if (r.URL.Path == "/run" || r.URL.Path == macSessionEndpoint) && r.Method == http.MethodPost ||
+		if (r.URL.Path == "/run" || r.URL.Path == macSessionEndpoint || r.URL.Path == workMemEndpoint) && r.Method == http.MethodPost ||
 			(r.URL.Path == "/file" || r.URL.Path == pastedImageEndpoint) && r.Method == http.MethodGet {
 			activity.Lock()
 			if draining {

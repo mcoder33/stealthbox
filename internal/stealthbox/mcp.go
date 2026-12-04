@@ -120,7 +120,7 @@ func dispatchMCP(ctx context.Context, c Config, scope MCPScope, req mcpRequest, 
 			"protocolVersion": protocol,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo":      map[string]string{"name": "stealthbox", "version": BuildVersion},
-			"instructions":    Guide(scope.Project, scope.Runner),
+			"instructions":    Guide(scope.Project, scope.Runner) + workMemGuide(ctx, c),
 		}
 	case "ping":
 		resp.Result = map[string]any{}
