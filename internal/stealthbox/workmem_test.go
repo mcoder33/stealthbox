@@ -352,8 +352,21 @@ func TestWorkMemDropAfterPostIsUnknownNotUnavailable(t *testing.T) {
 		}
 	})
 	_, _, err := runWorkMem(c, "", time.Minute, "a")
-	if err == nil || errors.Is(err, ErrWorkMemUnavailable) || !strings.Contains(err.Error(), "outcome unknown") || posts.Load() != 1 {
+	if !errors.Is(err, ErrWorkMemOutcomeUnknown) || errors.Is(err, ErrWorkMemUnavailable) || posts.Load() != 1 {
 		t.Fatalf("posts=%d err=%v", posts.Load(), err)
+	}
+}
+
+func TestWorkMemCancelAfterPostIsUnknown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	c, _ := fakeBridge(t, `,"workmem":{"found":true,"path":"/wm"}`, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		cancel()
+		<-r.Context().Done()
+	})
+	err := RunWorkMem(ctx, c, []string{"a"}, strings.NewReader(""), time.Minute, io.Discard, io.Discard)
+	if !errors.Is(err, ErrWorkMemOutcomeUnknown) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("err=%v", err)
 	}
 }
 

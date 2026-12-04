@@ -47,6 +47,10 @@ const (
 // the Mac is unreachable, the link is disabled or WorkMem is not installed.
 var ErrWorkMemUnavailable = errors.New("WorkMem on the Mac is unavailable")
 
+// ErrWorkMemOutcomeUnknown means the request may have reached WorkMem: the
+// command may have run, so check before repeating it.
+var ErrWorkMemOutcomeUnknown = errors.New("WorkMem call outcome unknown, the command may have run")
+
 // WorkMemConfig is read on the Mac. Without it the link is on whenever
 // WorkMem is found.
 type WorkMemConfig struct {
@@ -410,12 +414,12 @@ func postWorkMem(ctx context.Context, c Config, req workMemRequest) (workMemRepl
 		if errors.As(err, &op) && op.Op == "dial" {
 			return workMemReply{}, fmt.Errorf("%w: Mac bridge unreachable: %v", ErrWorkMemUnavailable, err)
 		}
-		return workMemReply{}, fmt.Errorf("WorkMem call outcome unknown, the command may have run: %w", err)
+		return workMemReply{}, fmt.Errorf("%w: %w", ErrWorkMemOutcomeUnknown, err)
 	}
 	defer res.Body.Close()
 	answer, err := io.ReadAll(io.LimitReader(res.Body, workMemMaxReply+1))
 	if err != nil || len(answer) > workMemMaxReply {
-		return workMemReply{}, errors.New("WorkMem call outcome unknown: the answer was cut short or is too large")
+		return workMemReply{}, fmt.Errorf("%w: the answer was cut short or is too large", ErrWorkMemOutcomeUnknown)
 	}
 	return decodeWorkMemAnswer(res.StatusCode, answer)
 }

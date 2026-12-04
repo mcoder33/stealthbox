@@ -26,7 +26,7 @@ func main() {
 	defer cancel()
 	if err := run(ctx, os.Args[1:]); err != nil {
 		if errors.Is(err, context.Canceled) {
-			if errors.Is(err, stealthbox.ErrSessionOutcomeUnknown) {
+			if errors.Is(err, stealthbox.ErrSessionOutcomeUnknown) || errors.Is(err, stealthbox.ErrWorkMemOutcomeUnknown) {
 				fmt.Fprintln(os.Stderr, "stealthbox:", err)
 			}
 			os.Exit(130)
