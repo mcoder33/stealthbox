@@ -296,13 +296,12 @@ func (s *mcpHTTPServer) initialize(w http.ResponseWriter, ctx context.Context, c
 	}
 	protocol := mcpProtocol(req.Params, mcpHTTPProtocol)
 	w.Header().Set(mcpSessionHeader, s.mintSession(client, protocol))
-	response := dispatchMCP(ctx, s.config, client.MCPScope, req, protocol, 0)
 	if client.serena {
-		result := response.Result.(map[string]any)
-		result["serverInfo"] = map[string]string{"name": "serena", "version": BuildVersion}
-		result["instructions"] = "Serena is pinned to each VM checkout. In workspace scope pass worktree on each tool call. Use initial_instructions for the selected worktree."
+		writeMCPHTTPResponse(w, mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: mcpInitializeResult(protocol, "serena",
+			"Serena is pinned to each VM checkout. In workspace scope pass worktree on each tool call. Use initial_instructions for the selected worktree.")})
+		return
 	}
-	writeMCPHTTPResponse(w, response)
+	writeMCPHTTPResponse(w, dispatchMCP(ctx, s.config, client.MCPScope, req, protocol, 0))
 }
 
 func mcpHTTPSupports(protocol string) bool {
