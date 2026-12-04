@@ -143,6 +143,9 @@ func mcpTools(c Config, scope MCPScope) any {
 	if c.Bridge.Enabled {
 		tools = append(tools, pastedImageToolDefinition())
 	}
+	if c.Bridge.Enabled && c.Bridge.AllowSessions {
+		tools = append(tools, macSessionToolDefinitions()...)
+	}
 	if c.Bridge.Enabled && c.Bridge.AllowExec {
 		for _, name := range []string{"local_exec", "mac_exec"} {
 			tools = append(tools, map[string]any{"name": name, "description": "Execute an explicit command in the connected local runner without synchronizing files. Requires local allow_exec. Runs with the local user's permissions; not a security sandbox.", "inputSchema": schema})
@@ -157,6 +160,13 @@ func callMCPTool(ctx context.Context, c Config, scope MCPScope, params json.RawM
 		Arguments json.RawMessage `json:"arguments"`
 	}
 	err := json.Unmarshal(params, &p)
+	if err == nil && (p.Name == macSessionListTool || p.Name == macSessionAskTool) {
+		text, err := callMacSessionTool(ctx, c, p.Name, p.Arguments)
+		if err != nil {
+			return map[string]any{"content": []map[string]string{{"type": "text", "text": err.Error()}}, "isError": true}
+		}
+		return map[string]any{"content": []map[string]string{{"type": "text", "text": text}}, "isError": false}
+	}
 	if err == nil && p.Name == readPastedImageTool {
 		result, err := callPastedImageTool(ctx, c, p.Arguments)
 		if err != nil {

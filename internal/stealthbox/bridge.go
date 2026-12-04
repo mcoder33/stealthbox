@@ -116,13 +116,15 @@ func bridgeHandler(c Config, queue *runnerQueue) http.Handler {
 		switch r.Method + " " + r.URL.Path {
 		case "GET /health":
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "allow_exec": c.Bridge.AllowExec, "config_hash": configHash(c)})
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "allow_exec": c.Bridge.AllowExec, "allow_sessions": c.Bridge.AllowSessions, "config_hash": configHash(c)})
 		case "GET " + pastedImageEndpoint:
 			servePastedImage(w, r)
 		case "GET /file":
 			serveFile(w, r, c, queue)
 		case "POST /run":
 			serveBridgeRun(w, r, c, queue)
+		case "POST " + macSessionEndpoint:
+			serveMacSession(w, r, c)
 		default:
 			http.NotFound(w, r)
 		}
@@ -439,7 +441,7 @@ func serveManagedBridge(ctx context.Context, c Config, ready chan<- struct{}, st
 			stop()
 			return
 		}
-		if r.URL.Path == "/run" && r.Method == http.MethodPost ||
+		if (r.URL.Path == "/run" || r.URL.Path == macSessionEndpoint) && r.Method == http.MethodPost ||
 			(r.URL.Path == "/file" || r.URL.Path == pastedImageEndpoint) && r.Method == http.MethodGet {
 			activity.Lock()
 			if draining {

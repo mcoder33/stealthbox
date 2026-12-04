@@ -33,6 +33,7 @@ def run():
    c=json.loads(config.read_text());assert c['projects']['demo']['agent']=='codex';assert c['projects']['demo']['runner']=='vm'
    send('jjj\r');until('Mac-user permissions');send('\r');until('VM: dev-vm · Mac bridge: on');assert json.loads(config.read_text())['bridge']['enabled']
    send('jjj\r');until('Mac-user permissions');send('j\r');until('VM: dev-vm · Mac bridge: on');assert json.loads(config.read_text())['bridge']['allow_exec']
+   send('jjj\r');until('Mac-user permissions');send('jj\r');until('VM: dev-vm · Mac bridge: on');assert json.loads(config.read_text())['bridge']['allow_sessions']
    send('\x1b');p.wait(timeout=3);assert p.returncode==0
    restored=termios.tcgetattr(master);assert restored[3]&(termios.ICANON|termios.ECHO)==original[3]&(termios.ICANON|termios.ECHO)
    clean=ANSI.sub('',initial).replace('\r','').strip('\n')

@@ -16,9 +16,10 @@ import (
 )
 
 type BridgeState struct {
-	OK         bool   `json:"ok"`
-	AllowExec  bool   `json:"allow_exec"`
-	ConfigHash string `json:"config_hash"`
+	OK            bool   `json:"ok"`
+	AllowExec     bool   `json:"allow_exec"`
+	AllowSessions bool   `json:"allow_sessions"`
+	ConfigHash    string `json:"config_hash"`
 }
 
 func BridgeStatus(ctx context.Context, c Config) (BridgeState, error) {

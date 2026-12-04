@@ -50,13 +50,15 @@ type Forward struct {
 	Remote int `json:"remote"`
 }
 type BridgeConfig struct {
-	Enabled        bool   `json:"enabled"`
-	Socket         string `json:"socket"`
-	RemoteSocket   string `json:"remote_socket"`
-	Token          string `json:"token,omitempty"`
-	AllowExec      bool   `json:"allow_exec"`
-	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
-	MaxBytes       int64  `json:"max_bytes,omitempty"`
+	Enabled      bool   `json:"enabled"`
+	Socket       string `json:"socket"`
+	RemoteSocket string `json:"remote_socket"`
+	Token        string `json:"token,omitempty"`
+	AllowExec    bool   `json:"allow_exec"`
+	// AllowSessions lets VM agents ask live agent sessions on the Mac.
+	AllowSessions  bool  `json:"allow_sessions,omitempty"`
+	TimeoutSeconds int   `json:"timeout_seconds,omitempty"`
+	MaxBytes       int64 `json:"max_bytes,omitempty"`
 }
 
 func DefaultConfig() (Config, error) {
