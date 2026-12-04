@@ -92,10 +92,10 @@ Docker нужен на той машине, где будут выполнять
 в `~/.local/bin/stealthbox` без перезаписи существующего файла.
 
 ```sh
-curl -fLo stealthbox-install.sh https://raw.githubusercontent.com/mcoder33/stealthbox/v0.9.1/install.sh
+curl -fLo stealthbox-install.sh https://raw.githubusercontent.com/mcoder33/stealthbox/v0.10.0/install.sh
 ```
 
-Посмотри скачанный скрипт и запусти его. [Исходник установщика v0.9.1](https://github.com/mcoder33/stealthbox/blob/v0.9.1/install.sh)
+Посмотри скачанный скрипт и запусти его. [Исходник установщика v0.10.0](https://github.com/mcoder33/stealthbox/blob/v0.10.0/install.sh)
 
 ```sh
 sh stealthbox-install.sh
