@@ -82,8 +82,18 @@ func readBridgeHealth(ctx context.Context, client *http.Client, token, query str
 	return s, nil
 }
 
+// BridgeStatus checks the local daemon without starting WorkMem.
 func BridgeStatus(ctx context.Context, c Config) (BridgeState, error) {
-	s, err := readBridgeHealth(ctx, bridgeHTTP(c.Bridge.Socket), c.Bridge.Token, "?"+workMemVersionQuery)
+	return localBridgeStatus(ctx, c, "")
+}
+
+// BridgeStatusWithWorkMemVersion also asks WorkMem for its version, for the owner's status line.
+func BridgeStatusWithWorkMemVersion(ctx context.Context, c Config) (BridgeState, error) {
+	return localBridgeStatus(ctx, c, "?"+workMemVersionQuery)
+}
+
+func localBridgeStatus(ctx context.Context, c Config, query string) (BridgeState, error) {
+	s, err := readBridgeHealth(ctx, bridgeHTTP(c.Bridge.Socket), c.Bridge.Token, query)
 	if err == nil {
 		return s, nil
 	}

@@ -127,8 +127,11 @@ func isExecutableFile(path string) bool {
 }
 
 // workMemVersions remembers successful `--version` answers per installed
-// file for bridge-status. Concurrent requests share one run.
+// file for bridge-status. Concurrent requests share one run, which ends with
+// the bridge service.
 type workMemVersions struct {
+	service context.Context
+	running sync.WaitGroup
 	mu      sync.Mutex
 	known   map[workMemFile]string
 	pending map[workMemFile]*workMemVersionCall
@@ -146,8 +149,8 @@ type workMemVersionCall struct {
 	err     error
 }
 
-func newWorkMemVersions() *workMemVersions {
-	return &workMemVersions{known: make(map[workMemFile]string), pending: make(map[workMemFile]*workMemVersionCall)}
+func newWorkMemVersions(service context.Context) *workMemVersions {
+	return &workMemVersions{service: service, known: make(map[workMemFile]string), pending: make(map[workMemFile]*workMemVersionCall)}
 }
 
 // state finds WorkMem without starting it; withVersion also asks for its version.
@@ -180,6 +183,7 @@ func (v *workMemVersions) version(ctx context.Context, path string) (string, err
 	if !running {
 		call = &workMemVersionCall{done: make(chan struct{})}
 		v.pending[file] = call
+		v.running.Add(1)
 		go v.ask(file, call)
 	}
 	v.mu.Unlock()
@@ -194,7 +198,8 @@ func (v *workMemVersions) version(ctx context.Context, path string) (string, err
 // ask has its own timeout, so one caller giving up does not fail the others.
 // Only a successful answer is remembered.
 func (v *workMemVersions) ask(file workMemFile, call *workMemVersionCall) {
-	call.version, call.err = workMemVersion(context.Background(), file.path)
+	defer v.running.Done()
+	call.version, call.err = workMemVersion(v.service, file.path)
 	v.mu.Lock()
 	delete(v.pending, file)
 	if call.err == nil {
@@ -203,6 +208,9 @@ func (v *workMemVersions) ask(file workMemFile, call *workMemVersionCall) {
 	v.mu.Unlock()
 	close(call.done)
 }
+
+// wait returns once every version check has ended; cancel the service first.
+func (v *workMemVersions) wait() { v.running.Wait() }
 
 func workMemVersion(ctx context.Context, path string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, workMemVersionTimeout)

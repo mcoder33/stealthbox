@@ -24,7 +24,8 @@ import (
 const fakeWorkMemScript = `#!/bin/sh
 if [ "$1" = "--version" ]; then
   echo x >> "$0.version-asked"
-  if [ -e "$0.version-slow" ]; then sleep 1; fi
+  echo $$ > "$0.version-pid"
+  if [ -e "$0.version-slow" ]; then sleep "$(cat "$0.version-slow")"; fi
   if [ -e "$0.version-broken" ]; then exit 1; fi
   echo "work-memory 9.9.9"; exit 0
 fi
@@ -393,14 +394,14 @@ func TestBridgeStatusRetriesFailedVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := workMemBridge(t, nil)
-	state, err := BridgeStatus(context.Background(), c)
+	state, err := BridgeStatusWithWorkMemVersion(context.Background(), c)
 	if err != nil || !state.WorkMem.Found || state.WorkMem.Error == "" {
 		t.Fatalf("broken version: %+v %v", state.WorkMem, err)
 	}
 	if err := os.Remove(path + ".version-broken"); err != nil {
 		t.Fatal(err)
 	}
-	state, err = BridgeStatus(context.Background(), c)
+	state, err = BridgeStatusWithWorkMemVersion(context.Background(), c)
 	if err != nil || state.WorkMem.Version != "work-memory 9.9.9" || state.WorkMem.Error != "" {
 		t.Fatalf("a transient failure was cached: %+v %v", state.WorkMem, err)
 	}
@@ -409,7 +410,7 @@ func TestBridgeStatusRetriesFailedVersion(t *testing.T) {
 func TestBridgeStatusAsksVersionOnceForConcurrentRequests(t *testing.T) {
 	pathDir, _ := isolateWorkMemLookup(t)
 	path := writeFakeWorkMem(t, pathDir)
-	if err := os.WriteFile(path+".version-slow", nil, 0o600); err != nil {
+	if err := os.WriteFile(path+".version-slow", []byte("1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	c := workMemBridge(t, nil)
@@ -419,7 +420,7 @@ func TestBridgeStatusAsksVersionOnceForConcurrentRequests(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if state, err := BridgeStatus(context.Background(), c); err == nil && state.WorkMem != nil {
+			if state, err := BridgeStatusWithWorkMemVersion(context.Background(), c); err == nil && state.WorkMem != nil {
 				versions[i] = state.WorkMem.Version
 			}
 		}()
@@ -465,12 +466,12 @@ func TestFormatBridgeStatusExplainsWorkMem(t *testing.T) {
 func TestBridgeStatusReportsWorkMemVersion(t *testing.T) {
 	pathDir, _ := isolateWorkMemLookup(t)
 	c := workMemBridge(t, nil)
-	state, err := BridgeStatus(context.Background(), c)
+	state, err := BridgeStatusWithWorkMemVersion(context.Background(), c)
 	if err != nil || state.WorkMem == nil || state.WorkMem.Found || state.WorkMem.Error == "" {
 		t.Fatalf("absent WorkMem: %+v %v", state.WorkMem, err)
 	}
 	path := writeFakeWorkMem(t, pathDir)
-	state, err = BridgeStatus(context.Background(), c)
+	state, err = BridgeStatusWithWorkMemVersion(context.Background(), c)
 	if err != nil || !state.WorkMem.Found || state.WorkMem.Path != path || state.WorkMem.Version != "work-memory 9.9.9" {
 		t.Fatalf("%+v %v", state.WorkMem, err)
 	}
@@ -544,5 +545,58 @@ func TestWorkMemPostToMissingSocketIsUnavailable(t *testing.T) {
 	_, err := postWorkMem(context.Background(), c, workMemRequest{Args: []string{"a"}, TimeoutSeconds: 1})
 	if !errors.Is(err, ErrWorkMemUnavailable) {
 		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestBridgeStatusChecksDaemonWithoutAskingVersion(t *testing.T) {
+	pathDir, _ := isolateWorkMemLookup(t)
+	path := writeFakeWorkMem(t, pathDir)
+	if err := os.WriteFile(path+".version-slow", []byte("5"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := workMemBridge(t, nil)
+	probe, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	state, err := BridgeStatus(probe, c)
+	if err != nil || state.WorkMem == nil || !state.WorkMem.Found {
+		t.Fatalf("a slow WorkMem made a healthy bridge look down: %+v %v", state.WorkMem, err)
+	}
+	if _, err := os.Stat(path + ".version-asked"); !os.IsNotExist(err) {
+		t.Fatal("the daemon check started WorkMem for its version")
+	}
+}
+
+func TestWorkMemVersionStopsWithTheBridge(t *testing.T) {
+	pathDir, _ := isolateWorkMemLookup(t)
+	path := writeFakeWorkMem(t, pathDir)
+	if err := os.WriteFile(path+".version-slow", []byte("30"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	service, stop := context.WithCancel(context.Background())
+	versions := newWorkMemVersions(service)
+	request, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if _, err := versions.version(request, path); err == nil {
+		t.Fatal("version answered while WorkMem was still sleeping")
+	}
+	raw, err := os.ReadFile(path + ".version-pid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	waited := make(chan struct{})
+	go func() { versions.wait(); close(waited) }()
+	select {
+	case <-waited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("bridge shutdown did not wait for the version check")
+	}
+	if syscall.Kill(pid, 0) == nil {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		t.Fatalf("version check %d outlived the bridge", pid)
 	}
 }

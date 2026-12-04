@@ -107,7 +107,10 @@ func BridgeHandler(c Config) http.Handler {
 }
 
 func bridgeHandler(c Config, queue *runnerQueue) http.Handler {
-	workMem := newWorkMemVersions()
+	return bridgeServiceHandler(c, queue, newWorkMemVersions(context.Background()))
+}
+
+func bridgeServiceHandler(c Config, queue *runnerQueue, workMem *workMemVersions) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		supplied := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if len(c.Bridge.Token) < 32 || subtle.ConstantTimeCompare([]byte(supplied), []byte(c.Bridge.Token)) != 1 {
@@ -417,7 +420,10 @@ func serveManagedBridge(ctx context.Context, c Config, ready chan<- struct{}, st
 	if err = os.Chmod(socket, 0600); err != nil {
 		return err
 	}
-	handler := BridgeHandler(c)
+	// Version checks end with the service, and shutdown waits for them.
+	workMem := newWorkMemVersions(ctx)
+	defer workMem.wait()
+	handler := bridgeServiceHandler(c, &runnerQueue{waiting: make(map[string][]chan struct{})}, workMem)
 	var activity sync.Mutex
 	activeRequests := 0
 	draining := false

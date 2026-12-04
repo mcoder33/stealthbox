@@ -421,7 +421,7 @@ func run(ctx context.Context, args []string) error {
 			fmt.Println("Would check bridge status")
 			return nil
 		}
-		s, e := stealthbox.BridgeStatus(ctx, c)
+		s, e := stealthbox.BridgeStatusWithWorkMemVersion(ctx, c)
 		if e != nil {
 			return e
 		}

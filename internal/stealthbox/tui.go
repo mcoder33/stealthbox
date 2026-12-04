@@ -230,7 +230,7 @@ func TUI(ctx context.Context, path string) error {
 					err = StopBridgeService(ctx, c)
 				case 6:
 					var state BridgeState
-					state, err = BridgeStatus(ctx, c)
+					state, err = BridgeStatusWithWorkMemVersion(ctx, c)
 					if err == nil {
 						fmt.Println(FormatBridgeStatus(state))
 					}
