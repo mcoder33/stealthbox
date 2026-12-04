@@ -92,6 +92,35 @@ func TestMCPMacSessionAskReachesMacCodexAsMarkedAgentMessage(t *testing.T) {
 	}
 }
 
+func TestMacSessionAskAllowsEscapedMessageAtTextLimit(t *testing.T) {
+	c, rollout := macSessionBridge(t, true)
+	const firstLine = "Первая строка `<example>` \"пример\" 🌊\r\n"
+	// A control byte needs six JSON bytes. The decoded text is exactly 1 MiB.
+	message := firstLine + strings.Repeat("\x1a", macSessionMaxMessage-len(firstLine))
+	args, err := json.Marshal(macSessionRequest{Target: "codex:" + codexTestID, Message: message})
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer, err := callMacSessionTool(t.Context(), c, macSessionAskTool, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reply sessionReply
+	if err := json.Unmarshal([]byte(answer), &reply); err != nil {
+		t.Fatal(err)
+	}
+	if want := (sessionReply{Agent: "codex", ID: codexTestID, Answer: "correlated answer"}); reply != want {
+		t.Fatalf("reply = %#v, want %#v", reply, want)
+	}
+	queued, err := os.ReadFile(rollout + ".queued")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(queued) != macAgentMessageMarker+message {
+		t.Fatalf("queued text differs from original, length = %d", len(queued))
+	}
+}
+
 func TestMCPMacSessionListUsesTheMacLocalRoot(t *testing.T) {
 	c, _ := macSessionBridge(t, true)
 	_, isError, text := callMacSessionMCP(t, c, "mac_session_list", map[string]any{})
@@ -139,5 +168,30 @@ func TestBridgeMacSessionRejectsMalformedRequests(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("%s: code = %d, body = %s", body, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+func TestBridgeMacSessionRejectsOversizeRequests(t *testing.T) {
+	c := bridgeConfig(t)
+	c.Bridge.AllowSessions = true
+	h := BridgeHandler(c)
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"decoded message", `{"target":"codex:` + codexTestID + `","message":"` +
+			strings.Repeat("x", macSessionMaxMessage+1) + `"}`, "at most 1 MiB"},
+		{"encoded request", strings.Repeat(" ", 6*macSessionMaxMessage+4096) + `{}`, "invalid Mac session request"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://unix"+macSessionEndpoint, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer "+c.Bridge.Token)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), tc.want) {
+				t.Fatalf("HTTP %d: %s", rec.Code, rec.Body.String())
+			}
+		})
 	}
 }
