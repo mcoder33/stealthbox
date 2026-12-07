@@ -180,6 +180,16 @@ func configureDirectSSH(ctx context.Context, alias string, log io.Writer) error 
 	return os.Setenv("STEALTHBOX_SSH_CONFIG", path)
 }
 
+// PrintDirectSSHConfig prepares the same direct route as connect --direct and
+// returns its OpenSSH configuration path to the autonomous project launcher.
+func PrintDirectSSHConfig(ctx context.Context, alias string, output, log io.Writer) error {
+	if err := configureDirectSSH(ctx, alias, log); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintln(output, os.Getenv("STEALTHBOX_SSH_CONFIG"))
+	return err
+}
+
 func directSSHConfig(alias, name, ip, device, key, dir string) string {
 	// Separate masters prevent attachment to a connection established via VPN.
 	conf := fmt.Sprintf("Host %s\n    ProxyCommand /usr/bin/nc -4 -G 8 -b %s %s %%p\n", name, device, ip)
