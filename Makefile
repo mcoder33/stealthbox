@@ -1,4 +1,4 @@
-.PHONY: build test e2e e2e-workspaces release windows-payload
+.PHONY: build test e2e e2e-workspaces e2e-projects release windows-payload
 VERSION ?= dev
 build:
 	go build -ldflags "-X main.version=$(VERSION)" -o bin/stealthbox ./cmd/stealthbox
@@ -8,6 +8,8 @@ test:
 e2e:
 	python3 tests/integration/e2e.py
 	python3 tests/integration/workspaces.py
+e2e-projects:
+	python3 tests/integration/autonomous_projects.py
 e2e-workspaces:
 	python3 tests/integration/workspaces.py
 windows-payload:

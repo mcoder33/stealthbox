@@ -340,6 +340,35 @@ Whole Projects продолжает работать: первый запуск 
 Клонируй нужные репозитории на ВМ обычным Git. Setup создаёт корень, но не клонирует
 проекты. Одна конфигурация соответствует одной ВМ.
 
+## Автономная задача на ВМ
+
+В каталоге проекта на Mac запусти `stealthbox-work`. Для новой задачи ВМ получает код и отдельную ветку. Когда откроется оболочка задачи, можно закрыть ноутбук. Команды, которым нужны только файлы, сеть и инструменты ВМ, продолжат работать в tmux. Команды с явным `--runner local` требуют подключённого компьютера.
+
+Если ты уже вошёл в обычную оболочку ВМ через `stealthbox-work`, открой каталог проекта и запусти `stealthbox-project`. При работе из общей папки можно передать адрес репозитория. Для приватного репозитория ВМ нужен собственный доступ к Git.
+
+Каждая новая задача получает отдельное рабочее дерево. Для каждого URL origin с четвёртой задачи ВМ сохраняет общий репозиторий и использует его при последующих запусках. Возврат в существующую задачу открывает прежний каталог с твоими правками. Обновление происходит при создании задачи. Результат можно зафиксировать в её ветке.
+
+Checkout каждой из первых трёх задач остаётся на ВМ вместе с незакоммиченными правками. Список задач показывает ID и каталог каждой копии. Запустить новую задачу или вернуться в одну из предыдущих можно так.
+
+```sh
+stealthbox-work project new --source origin
+stealthbox-work project new --source mac
+stealthbox-work project list
+stealthbox-work project resume ID
+```
+
+Источник `mac` берёт текущее содержимое рабочего дерева, включая разрешённые новые файлы. Задача получает изменения поверх опубликованного базового коммита. Коммиты, сделанные только на Mac, остаются в исходном checkout. Если ВМ не может получить базу, запуск завершится с ошибкой.
+
+Для установки из checkout на Mac с готовым профилем `~/.config/stealthbox/work` нужны Python 3.9+, Git, Go для сборки и доступ по SSH на ВМ. На ВМ также нужен tmux. Сохрани текущий launcher перед заменой. В командах подставь SSH-алиас профиля и его `remote_dir` (здесь `dev-vm` и `~/.stealthbox`).
+
+```sh
+install -m 755 tools/stealthbox-project "$HOME/.local/bin/stealthbox-project"
+go build -o "$HOME/.config/stealthbox/work/stealthbox-project-direct" ./cmd/stealthbox
+scp tools/stealthbox-project dev-vm:.stealthbox/bin/stealthbox-project
+ssh dev-vm 'chmod 755 ~/.stealthbox/bin/stealthbox-project && mkdir -p ~/.local/bin && ln -sfn ~/.stealthbox/bin/stealthbox-project ~/.local/bin/stealthbox-project'
+install -m 755 tools/stealthbox-work "$HOME/.local/bin/stealthbox-work"
+```
+
 ## Работа внутри tmux
 
 В открывшемся терминале на ВМ:

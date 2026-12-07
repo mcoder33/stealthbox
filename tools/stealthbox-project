@@ -1,0 +1,566 @@
+#!/usr/bin/env python3
+"""Start and resume VM Git tasks, with optional one-way import from the Mac."""
+import argparse
+from collections import deque
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from urllib.parse import urlsplit
+
+EXCLUDED_NAMES = {
+    ".git", "node_modules", "vendor", ".serena", ".claude", ".codex", ".agents",
+    ".opencode", ".kimi-code", ".stealthbox-runner", ".stealthbox-qa", ".worktree",
+}
+ORIGIN_HEAD = "refs/stealthbox/origin-head"
+REUSE_AT = 4
+
+
+class ProjectError(Exception):
+    pass
+
+
+def git(directory, *args, env=None, data=None, optional=False):
+    result = subprocess.run(
+        ["git", "-C", directory, *args], env=env, input=data, stdin=subprocess.DEVNULL if data is None else None,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    if result.returncode and not optional:
+        detail = result.stderr.decode(errors="replace").strip()
+        raise ProjectError(f"git {args[0]}: {detail or 'команда завершилась с ошибкой'}")
+    return result.stdout if result.returncode == 0 else b""
+
+
+def git_text(directory, *args, **kwargs):
+    return os.fsdecode(git(directory, *args, **kwargs).strip())
+
+
+def validate_origin(value):
+    if re.fullmatch(r"[\w.-]+@[\w.-]+:[\w./-]+", value):
+        return value
+    origin = urlsplit(value)
+    if origin.query or origin.fragment or not origin.path or origin.path == "/":
+        raise ProjectError("Укажи URL Git-репозитория.")
+    if origin.scheme == "file" and not origin.netloc and origin.path.startswith("/"):
+        return value
+    if origin.scheme not in {"ssh", "https", "http"} or not origin.hostname:
+        raise ProjectError("Поддерживаются SSH, HTTPS и file URL Git-репозиториев.")
+    if origin.password or (origin.scheme != "ssh" and origin.username):
+        raise ProjectError("Укажи URL origin без учётных данных.")
+    return value
+
+
+def project_key(origin):
+    path = urlsplit(origin).path
+    if ":" in path and "@" in path.split(":", 1)[0]:
+        path = path.split(":", 1)[1]
+    name = PurePosixPath(path).name.removesuffix(".git")
+    name = re.sub(r"[^a-zA-Z0-9-]", "-", name).strip("-")[:32] or "project"
+    return f"{name}-{hashlib.sha256(origin.encode()).hexdigest()[:12]}"
+
+
+@contextmanager
+def project_lock(project):
+    project.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (project / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def read_sessions(root):
+    sessions = [json.loads(file.read_text()) for file in root.glob("*/sessions/*/session.json")]
+    return sorted(sessions, key=lambda row: row["created"], reverse=True)
+
+
+def fetch_origin(repo, origin):
+    if git_text(repo, "config", "--get", "remote.origin.url") != origin:
+        raise ProjectError(f"У существующего репозитория другой origin: {repo}")
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+    git(repo, "fetch", "--prune", "--no-recurse-submodules", "origin",
+        f"+HEAD:{ORIGIN_HEAD}", "+refs/heads/*:refs/remotes/origin/*", env=env)
+
+
+def init_repo(repo, origin):
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "remote", "add", "origin", origin)
+
+
+def checkout_base(repo, ref, requested_base):
+    if requested_base:
+        if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", requested_base):
+            raise ProjectError("Нужен полный Git SHA для снимка с Mac.")
+        if not git_text(repo, "rev-parse", "--verify", requested_base + "^{commit}", optional=True):
+            raise ProjectError("GitLab не содержит базу снимка с Mac. Выбери Git origin или опубликуй базовую ветку.")
+        return requested_base
+    target = f"refs/remotes/origin/{ref}" if ref else ORIGIN_HEAD
+    return git_text(repo, "rev-parse", "--verify", target + "^{commit}")
+
+
+def prepare_checkout(project, task_dir, reusable, origin, ref, requested_base, patch):
+    branch = "stealthbox/" + task_dir.name
+    repo = project / "repo" if reusable else task_dir / "checkout"
+    if reusable and not repo.exists():
+        with tempfile.TemporaryDirectory(dir=project, prefix=".repo-") as scratch:
+            staging = Path(scratch) / "repo"
+            init_repo(staging, origin)
+            fetch_origin(staging, origin)
+            staging.rename(repo)
+    else:
+        if not reusable:
+            init_repo(repo, origin)
+        fetch_origin(repo, origin)
+    base = checkout_base(repo, ref, requested_base)
+    checkout = repo / ".worktree" / task_dir.name if reusable else repo
+    if reusable:
+        git(repo, "worktree", "add", "--no-track", "-b", branch, checkout, base)
+    else:
+        git(repo, "checkout", "-q", "--no-track", "-b", branch, base)
+    if patch:
+        # Apply both the index and worktree. An empty index is meaningful for
+        # new files, and preserving added files avoids Git ignore ambiguities.
+        git(checkout, "apply", "--index", "--binary", "-", data=patch)
+    return checkout, base, branch
+
+
+def start_task(root, source, ref, base, patch):
+    origin = validate_origin(source)
+    if ref and not re.fullmatch(r"[\w./-]+", ref):
+        raise ProjectError("Некорректное имя ветки origin.")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    project = root / project_key(origin)
+    with project_lock(project):
+        # Count by durable successful task records, including all detached tasks.
+        reusable = sum(1 for _ in project.glob("sessions/*/session.json")) >= REUSE_AT - 1
+        reuse_dir = project / "repo"
+        already_reusable = reuse_dir.exists()
+        task_id = uuid.uuid4().hex[:16]
+        task_dir = project / "sessions" / task_id
+        task_dir.mkdir(mode=0o700, parents=True)
+        try:
+            checkout, commit, branch = prepare_checkout(project, task_dir, reusable, origin, ref, base, patch)
+            row = {
+                "id": task_id, "project": project.name, "origin": origin, "ref": ref,
+                "base": commit, "branch": branch, "checkout": str(checkout),
+                "storage": "reusable" if reusable else "standalone", "created": time.time_ns(),
+            }
+            (task_dir / "preparing.json").write_text(json.dumps(row) + "\n")
+            (task_dir / "preparing.json").rename(task_dir / "session.json")
+        except BaseException:
+            if (task_dir / "session.json").exists():
+                raise
+            if reusable and reuse_dir.exists():
+                checkout = reuse_dir / ".worktree" / task_id
+                if checkout.exists():
+                    git(reuse_dir, "worktree", "remove", "--force", checkout, optional=True)
+                if not checkout.exists():
+                    git(reuse_dir, "branch", "-D", "stealthbox/" + task_id, optional=True)
+                    # Before the first successful task, this repository has
+                    # only its newly fetched objects and no published checkout.
+                    if not already_reusable and not git(reuse_dir, "for-each-ref", "refs/heads"):
+                        shutil.rmtree(reuse_dir)
+            shutil.rmtree(task_dir)
+            raise
+    return row
+
+
+def find_task(root, task_id):
+    for entry in read_sessions(root):
+        if entry["id"] == task_id:
+            if not Path(entry["checkout"]).is_dir():
+                raise ProjectError(f"Checkout задачи {task_id} отсутствует: {entry['checkout']}")
+            return entry
+    raise ProjectError(f"Задача не найдена: {task_id}")
+
+
+def attach_task(row, config):
+    checkout = row["checkout"]
+    name = "project-" + row["id"]
+    tmux = ["tmux", "-L", "stealthbox"]
+    target = "=" + name
+    if subprocess.run([*tmux, "has-session", "-t", target], capture_output=True).returncode:
+        binary = config.parent / "bin" / "stealthbox"
+        shell = shlex.join([str(binary), "workspace", "--config", str(config), "--path",
+                            checkout, "--agent", "shell", "--runner", "vm", "--session", "shell"])
+        result = subprocess.run([*tmux, "new-session", "-d", "-s", name, "-c", checkout, shell],
+                                capture_output=True, text=True)
+        # Another client might have resumed the same detached task concurrently.
+        if result.returncode and subprocess.run([*tmux, "has-session", "-t", target],
+                                               capture_output=True).returncode:
+            raise ProjectError(result.stderr.strip() or "Не удалось открыть tmux-задачу.")
+    method = "switch-client" if os.environ.get("TMUX", "").split(",")[0].endswith("/stealthbox") else "attach-session"
+    return subprocess.call([*tmux, method, "-t", target])
+
+
+def load_workspace(config):
+    workspace = json.loads(config.read_text()).get("workspace", {})
+    if not isinstance(workspace, dict):
+        raise ProjectError(f"Некорректный workspace: {config}")
+    return workspace
+
+
+def within(path, root):
+    return path == root or root in path.parents
+
+
+def checkout_below(path, root):
+    top = git_text(path, "rev-parse", "--show-toplevel", optional=True)
+    if not top:
+        return None
+    checkout = Path(top).resolve()
+    root = Path(root).expanduser().resolve()
+    return checkout if checkout != root and within(checkout, root) else None
+
+
+def source_excludes(repo, workspace):
+    root = Path(workspace["local_root"]).expanduser().resolve()
+    scope = repo.relative_to(root).as_posix()
+    selected = []
+    for exclude in workspace.get("source_excludes", []):
+        if not isinstance(exclude, str) or not exclude or exclude != PurePosixPath(exclude).as_posix() \
+                or exclude.startswith("/") or ".." in PurePosixPath(exclude).parts or exclude == "." \
+                or any(char in exclude for char in "\0\n\r:\\*?[]"):
+            raise ProjectError("workspace.source_excludes должен содержать относительные пути.")
+        if scope == exclude or scope.startswith(exclude + "/"):
+            raise ProjectError(f"Checkout исключён из переноса с Mac: {repo}")
+        if exclude.startswith(scope + "/"):
+            selected.append(exclude[len(scope) + 1:])
+    return selected
+
+
+def excluded_path(name, excludes):
+    return any(part in EXCLUDED_NAMES or part.startswith(".env") for part in name.split("/")) or any(
+        name == excluded or name.startswith(excluded + "/") for excluded in excludes
+    )
+
+
+def safe_snapshot_link(repo, path, excludes, available):
+    pending = deque(path.relative_to(repo).parts)
+    current = repo
+    links = 0
+    while pending:
+        part = pending.popleft()
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            if current == repo:
+                return False
+            current = current.parent
+            continue
+        candidate = current / part
+        relative = candidate.relative_to(repo).as_posix()
+        if excluded_path(relative, excludes):
+            return False
+        if candidate.is_symlink():
+            target = os.readlink(candidate)
+            if os.path.isabs(target) or relative not in available or links == 40:
+                return False
+            pending.extendleft(reversed(target.split("/")))
+            links += 1
+            continue
+        if not candidate.exists():
+            return False
+        current = candidate
+    return current.relative_to(repo).as_posix() in available
+
+
+def snapshot_paths(repo, names, base_names, excludes, safe_links, tracked):
+    available = {os.fsdecode(name) for name in tracked.split(b"\0") if name}
+    for name in tuple(available):
+        if not excluded_path(name, excludes):
+            available.update(parent.as_posix() for parent in PurePosixPath(name).parents)
+    protected = {os.fsdecode(name) for name in base_names if excluded_path(os.fsdecode(name), excludes)}
+    protected_dirs = {parent.as_posix() for name in protected for parent in PurePosixPath(name).parents}
+    removed, staged = [], []
+    for raw in sorted(names):
+        name = os.fsdecode(raw)
+        if not name or name.endswith("/") or excluded_path(name, excludes):
+            continue
+        path = repo / name
+        parents = list(PurePosixPath(name).parents)
+        if any((repo / parent).is_symlink() for parent in parents) or not os.path.lexists(path):
+            if raw in base_names:
+                removed.append(raw)
+            continue
+        if path.is_symlink():
+            if not safe_links or not safe_snapshot_link(repo, path, excludes, available):
+                continue
+        elif path.is_dir():
+            if raw in base_names:
+                removed.append(raw)
+            continue
+        elif not path.is_file():
+            continue
+        if name in protected_dirs or any(parent.as_posix() in protected for parent in parents):
+            raise ProjectError(f"Замена затрагивает исключённый путь: {name}")
+        staged.append(raw)
+    return removed, staged
+
+
+def upstream_ref(repo):
+    ref = git_text(repo, "rev-parse", "--symbolic-full-name", "@{upstream}", optional=True)
+    prefix = "refs/remotes/origin/"
+    if ref.startswith(prefix):
+        return ref
+    return prefix + "HEAD"
+
+
+def local_snapshot(repo, workspace):
+    if git_text(repo, "config", "--bool", "core.sparseCheckout", optional=True) == "true":
+        raise ProjectError("Для переноса файлов с Mac нужен полный checkout Git.")
+    if git(repo, "ls-files", "--unmerged"):
+        raise ProjectError("На Mac есть неразрешённые Git-конфликты.")
+    base = git_text(repo, "merge-base", "HEAD", upstream_ref(repo), optional=True)
+    if not base:
+        raise ProjectError("На Mac нет общей базы с origin. Сначала выполни git fetch или выбери Git origin.")
+    excludes = source_excludes(repo, workspace)
+    base_names = set(git(repo, "ls-tree", "-rz", "--name-only", base).split(b"\0"))
+    changed = git(repo, "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", base, "--")
+    untracked = git(repo, "ls-files", "-z", "--others", "--exclude-standard")
+    names = set((changed + untracked).split(b"\0"))
+    tracked = git(repo, "ls-files", "-z", "--cached") + untracked
+    removed, staged = snapshot_paths(repo, names, base_names, excludes,
+                                     workspace.get("source_safe_links", False), tracked)
+    common_objects = repo / git_text(repo, "rev-parse", "--git-path", "objects")
+    with tempfile.TemporaryDirectory(prefix="stealthbox-project-index-") as scratch:
+        objects = Path(scratch) / "objects"
+        objects.mkdir()
+        alternates = str(common_objects.resolve())
+        if os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES"):
+            alternates += os.pathsep + os.environ["GIT_ALTERNATE_OBJECT_DIRECTORIES"]
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(scratch) / "index"),
+                   GIT_OBJECT_DIRECTORY=str(objects), GIT_ALTERNATE_OBJECT_DIRECTORIES=alternates)
+        git(repo, "read-tree", base, env=env)
+        if removed:
+            paths = b"".join(name + b"\0" for name in removed)
+            git(repo, "update-index", "--force-remove", "-z", "--stdin", env=env, data=paths)
+        if staged:
+            paths = b"".join(name + b"\0" for name in staged)
+            git(repo, "--literal-pathspecs", "add", "-A", "-f", "--pathspec-from-file=-",
+                "--pathspec-file-nul", env=env, data=paths)
+        staged_paths = git(repo, "diff", "--cached", "--name-only", "-z", "--no-renames", base, env=env)
+        if any(excluded_path(os.fsdecode(path), excludes) for path in staged_paths.split(b"\0") if path):
+            raise ProjectError("Снимок меняет исключённые пути. Перенос с Mac отменён.")
+        patch = git(repo, "diff", "--cached", "--binary", "--no-ext-diff", "--no-renames",
+                    "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", base, env=env)
+    return base, patch
+
+
+class Connection:
+    def __init__(self, config, workspace, client, direct):
+        self.config = config
+        self.workspace = workspace
+        self.client = client
+        self.root = Path(workspace["vm_root"]) / ".stealthbox-projects"
+        self.ssh = ["ssh", "-o", "ConnectTimeout=10"]
+        if direct:
+            profile_bin = Path(os.environ.get("STEALTHBOX_DIRECT_BIN", config.parent / "stealthbox-project-direct"))
+            direct_env = subprocess.check_output([profile_bin, "project-ssh-config", str(config)], text=True).strip()
+            self.ssh += ["-F", direct_env]
+        elif os.environ.get("STEALTHBOX_SSH_CONFIG"):
+            self.ssh += ["-F", os.environ["STEALTHBOX_SSH_CONFIG"]]
+
+    def remote(self, action, args, tty):
+        remote_dir = Path(self.workspace["remote_dir"])
+        argv = [str(remote_dir / "bin" / "stealthbox-project"), "_server",
+                "--root", str(self.root), "--config", str(remote_dir / "config.json"), action, *args]
+        return [*self.ssh, "-t" if tty else "-T", "--", self.workspace["host"], shlex.join(argv)]
+
+    def request(self, action, *args, patch=b""):
+        if not self.client:
+            return server_request(self.root, action, args, patch)
+        reply = subprocess.run(self.remote(action, args, tty=False), input=patch, stdout=subprocess.PIPE)
+        if reply.returncode:
+            if reply.returncode == 255 and action == "new":
+                raise ProjectError("Связь оборвалась при создании задачи. Проверь `stealthbox-work project list` перед повтором.")
+            raise ProjectError("Команда на ВМ завершилась с ошибкой.")
+        return json.loads(reply.stdout)
+
+    def attach(self, row):
+        if not self.client:
+            return attach_task(row, self.config)
+        args = self.remote("attach", (row["id"],), tty=True)
+        delay = 1
+        while True:
+            code = subprocess.call(args)
+            if code != 255:
+                return code
+            print(f"SSH disconnected. Resuming {row['id']} in {delay}s. Ctrl-C to stop.", file=sys.stderr)
+            time.sleep(delay)
+            delay = min(delay * 2, 15)
+
+
+def server_request(root, action, args, patch):
+    if action == "list" and not args:
+        return read_sessions(root)
+    if action == "resume" and len(args) == 1:
+        return find_task(root, args[0])
+    if action == "new":
+        new = argparse.ArgumentParser(prog="stealthbox-project new")
+        new.add_argument("origin")
+        new.add_argument("--ref", default="")
+        new.add_argument("--base", default="")
+        options = new.parse_args(args)
+        return start_task(root, options.origin, options.ref, options.base, patch)
+    raise ProjectError("Некорректный запрос к ВМ.")
+
+
+def known_projects(sessions):
+    projects = {}
+    for row in sessions:
+        projects.setdefault(row["project"], row["origin"])
+    return projects
+
+
+def choose_project(sessions):
+    options = list(known_projects(sessions).items())
+    for index, (key, origin) in enumerate(options, 1):
+        print(f"{index}. {key}  {origin}")
+    selected = input("Проект по номеру или SSH URL нового проекта: ").strip()
+    if selected.isdecimal() and 0 < int(selected) <= len(options):
+        return options[int(selected) - 1][1]
+    if not selected:
+        raise ProjectError("Проект не выбран.")
+    return selected
+
+
+def select_project(selection, sessions, workspace, client, origin_override):
+    if selection is None:
+        cwd = Path.cwd()
+    else:
+        cwd = Path(selection).expanduser()
+    root = workspace["local_root" if client else "vm_root"]
+    checkout = checkout_below(cwd, root) if cwd.is_dir() else None
+    if checkout:
+        raw = origin_override or git_text(checkout, "config", "--get", "remote.origin.url", optional=True)
+        if not raw:
+            raise ProjectError(f"У {checkout} не настроен origin. Укажи SSH URL проекта.")
+        return validate_origin(raw), checkout
+    value = origin_override or selection or choose_project(sessions)
+    projects = known_projects(sessions)
+    return validate_origin(projects.get(value, value)), None
+
+
+def mac_changes(repo):
+    return bool(git(repo, "status", "--porcelain", "--untracked-files=normal")
+                or git(repo, "rev-list", "--max-count=1", f"{upstream_ref(repo)}..HEAD", optional=True))
+
+
+def new_task(connection, origin, checkout, workspace, options):
+    ref = options.ref
+    if checkout and not ref:
+        upstream = upstream_ref(checkout).removeprefix("refs/remotes/origin/")
+        ref = upstream if upstream != "HEAD" else ""
+    source = options.source
+    if connection.client and checkout and source is None and mac_changes(checkout) and sys.stdin.isatty():
+        source = input("Есть неопубликованные изменения на Mac. Источник 1 Git origin [по умолчанию], 2 Mac: ").strip()
+        if source not in {"", "1", "2"}:
+            raise ProjectError("Выбери 1 для Git origin или 2 для Mac.")
+        source = "mac" if source == "2" else "origin"
+    args = [origin, "--ref", ref]
+    patch = b""
+    print(f"Новая задача: {origin} · {ref or 'ветка origin по умолчанию'}", file=sys.stderr, flush=True)
+    if source == "mac":
+        if not connection.client or not checkout:
+            raise ProjectError("Для источника Mac укажи локальную рабочую копию на Mac.")
+        base, patch = local_snapshot(checkout, workspace)
+        args += ["--base", base]
+    return connection.request("new", *args, patch=patch)
+
+
+def open_task(connection, row, options):
+    print(f'{row["project"]}  {row["id"]}  {row["checkout"]}', flush=True)
+    if options.no_attach:
+        return 0
+    return connection.attach(row)
+
+
+def server_main(parser, argv):
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("action")
+    options, rest = parser.parse_known_args(argv)
+    if options.action == "attach" and len(rest) == 1:
+        return attach_task(find_task(options.root, rest[0]), options.config)
+    patch = sys.stdin.buffer.read() if options.action == "new" else b""
+    print(json.dumps(server_request(options.root, options.action, rest, patch)))
+    return 0
+
+
+def select_task(connection, options, sessions, origin, checkout):
+    latest = next((row for row in sessions if row["origin"] == origin), None)
+    if options.action == "new":
+        return new_task(connection, origin, checkout, connection.workspace, options)
+    if latest:
+        print(f"Текущая задача проекта: {latest['id']}")
+        if sys.stdin.isatty() and not options.no_attach and options.action == "auto":
+            action = input("Enter — продолжить, n — новая задача: ").strip().lower()
+            if action in {"n", "н"}:
+                return new_task(connection, origin, checkout, connection.workspace, options)
+            if action:
+                raise ProjectError("Выбери Enter или n.")
+        return connection.request("resume", latest["id"])
+    if options.action == "resume":
+        raise ProjectError("У выбранного проекта ещё нет задач.")
+    if not sys.stdin.isatty() or input("У проекта ещё нет задач. Enter — начать новую: ").strip():
+        raise ProjectError("Чтобы начать задачу, запусти stealthbox-project new.")
+    return new_task(connection, origin, checkout, connection.workspace, options)
+
+
+def interactive_main(parser, argv, client):
+    parser.add_argument("--automatic", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--direct", action="store_true", help="использовать физический интерфейс Mac")
+    parser.add_argument("--origin", help="явный адрес Git origin на ВМ")
+    parser.add_argument("--source", choices=("origin", "mac"), help="источник начального состояния")
+    parser.add_argument("--ref", default="", help="ветка origin для новой задачи")
+    parser.add_argument("--no-attach", action="store_true", help="выбрать задачу без подключения к tmux")
+    parser.add_argument("action", nargs="?", choices=("auto", "new", "resume", "list"), default="auto")
+    parser.add_argument("selection", nargs="?", help="checkout Mac, SSH URL, ключ проекта или ID задачи")
+    options = parser.parse_intermixed_args(argv)
+    workspace = load_workspace(options.config)
+    if options.automatic:
+        root = workspace.get("local_root")
+        if not root or not checkout_below(Path.cwd(), root):
+            return 3
+    connection = Connection(options.config, workspace, client, options.direct)
+    if options.action == "resume" and options.selection and re.fullmatch(r"[0-9a-f]{16}", options.selection):
+        return open_task(connection, connection.request("resume", options.selection), options)
+    sessions = connection.request("list")
+    if options.action == "list":
+        for row in sessions:
+            print(f'{row["id"]}  {row["project"]}  {row["storage"]}  {row["checkout"]}')
+        return 0
+    origin, checkout = select_project(options.selection, sessions, workspace, client, options.origin)
+    return open_task(connection, select_task(connection, options, sessions, origin, checkout), options)
+
+
+def main():
+    argv = sys.argv[1:]
+    default_config = Path(__file__).resolve().parent.parent / "config.json"
+    parser = argparse.ArgumentParser(prog="stealthbox-project")
+    parser.add_argument("--config", type=Path, default=Path(os.environ.get("STEALTHBOX_CONFIG", default_config)))
+    if argv and argv[0] == "_server":
+        return server_main(parser, argv[1:])
+    if argv and argv[0] == "_client":
+        return interactive_main(parser, argv[1:], client=True)
+    return interactive_main(parser, argv, client=False)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ProjectError, OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+        print(f"stealthbox-project: {error}", file=sys.stderr)
+        sys.exit(1)
+    except (EOFError, KeyboardInterrupt):
+        sys.exit(130)

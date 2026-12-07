@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+
+work="${STEALTHBOX_WORK_DIR:-$HOME/.config/stealthbox/work}"
+profile="${STEALTHBOX_CONFIG:-$work/config.json}"
+project_bin="${STEALTHBOX_PROJECT_BIN:-$(dirname "$0")/stealthbox-project}"
+
+if [ "${1:-}" = project ]; then
+    shift
+    exec "$project_bin" _client --config "$profile" "$@"
+fi
+
+if [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ "$1" = --direct ]; }; then
+    if "$project_bin" _client --config "$profile" --automatic "$@"; then
+        exit 0
+    else
+        result=$?
+        if [ "$result" -ne 3 ]; then
+            exit "$result"
+        fi
+    fi
+fi
+
+exec "$work/stealthbox" connect --config "$profile" --binary "$work/stealthbox-linux" --agent shell "$@"

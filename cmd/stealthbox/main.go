@@ -81,6 +81,16 @@ func run(ctx context.Context, args []string) error {
 		}
 		return json.NewEncoder(os.Stdout).Encode(manifest)
 	}
+	if args[0] == "project-ssh-config" {
+		if len(args) != 2 {
+			return fmt.Errorf("usage: stealthbox project-ssh-config /path/to/config.json")
+		}
+		c, err := stealthbox.Load(args[1])
+		if err != nil {
+			return err
+		}
+		return stealthbox.PrintDirectSSHConfig(ctx, c.Workspace.Host, os.Stdout, os.Stderr)
+	}
 	if args[0] == "handshake" {
 		fmt.Println(stealthbox.Handshake())
 		return nil
